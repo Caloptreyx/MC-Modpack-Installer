@@ -1,7 +1,7 @@
 import { faDownload, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Group, SimpleGrid, Stack } from '@mantine/core';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
@@ -17,12 +17,14 @@ import { useToast } from '@/providers/ToastProvider.tsx';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import { useServerStore } from '@/stores/server.ts';
 import type { InstallMode, Loader, ModpackVersion, Overview, Provider } from '../../../lib/schemas.ts';
+import getVersion from '../../../api/server/getVersion.ts';
 import getVersions from '../../../api/server/getVersions.ts';
 import installModpack from '../../../api/server/installModpack.ts';
 import ModpackIcon from '../../../components/ModpackIcon.tsx';
 import ProviderMark from '../../../components/ProviderMark.tsx';
 import { recommendedImage, requiredJava } from '../../../lib/java.ts';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
+import { isServerBusy } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
 export interface InstallTarget {
@@ -74,33 +76,50 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { server, updateServer } = useServerStore();
   const canChangeImagePermission = useServerCan('startup.docker-image');
   // Core permissions modpacks.install doesn't replace. Both modes run the server's install container;
   // keeping worlds also overwrites and deletes files.
   const canWipe = useServerCan('settings.install');
   const canReplace = useServerCan(['settings.install', 'files.create', 'files.delete'], false);
+  const canCleanInstall = overview.allowCleanInstall && canWipe;
+  const defaultMode: InstallMode = !canReplace && canCleanInstall ? 'wipe' : 'replace';
+  const serverBusy = isServerBusy(server.status);
 
   const [loader, setLoader] = useState<Loader | null>(null);
   const [gameVersion, setGameVersion] = useState<string | null>(null);
   const [versionId, setVersionId] = useState<string | null>(null);
-  const [mode, setMode] = useState<InstallMode>('replace');
+  const [mode, setMode] = useState<InstallMode>(defaultMode);
   const [acceptEula, setAcceptEula] = useState(false);
   const [dockerImage, setDockerImage] = useState<string | null>(null);
   const [imageTouched, setImageTouched] = useState(false);
   const [loading, setLoading] = useState(false);
 
+  const targetKey = target
+    ? `${target.provider}:${target.projectId}:${target.preset?.loader ?? ''}:${target.preset?.gameVersion ?? ''}:${target.preset?.versionId ?? ''}`
+    : '';
+
   useEffect(() => {
-    if (!opened || !target) return;
+    if (!opened || !target) {
+      setLoader(null);
+      setGameVersion(null);
+      setVersionId(null);
+      setMode(defaultMode);
+      setAcceptEula(false);
+      setDockerImage(null);
+      setImageTouched(false);
+      return;
+    }
 
     setLoader(target.preset?.loader ?? null);
     setGameVersion(target.preset?.gameVersion ?? null);
     setVersionId(target.preset?.versionId ?? null);
-    setMode('replace');
+    setMode(defaultMode);
     setAcceptEula(false);
     setDockerImage(null);
     setImageTouched(false);
-  }, [opened, target]);
+  }, [opened, targetKey, defaultMode]);
 
   const enabled = opened && !!target;
   const versionsKey = target ? modpackQueryKeys.versions(server.uuid, target.provider, target.projectId) : [];
@@ -126,6 +145,21 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
     enabled: enabled && !!facets.data && (loader !== null || facets.data.loaders.length === 0),
   });
 
+  const presetVersionId = target?.preset?.versionId ?? null;
+  const isPresetVersion = !!presetVersionId && versionId === presetVersionId;
+  const filteredVersions = filtered.data?.versions.data ?? [];
+  const presetInFiltered = !!presetVersionId && filteredVersions.some((version) => version.id === presetVersionId);
+
+  // If the caller preselected an older version outside the top 100 results, fetch it directly
+  // instead of silently overwriting the user's selection.
+  const presetVersion = useQuery({
+    queryKey: target
+      ? modpackQueryKeys.version(server.uuid, target.provider, target.projectId, presetVersionId ?? '')
+      : [],
+    queryFn: () => getVersion(server.uuid, target!.provider, target!.projectId, presetVersionId!),
+    enabled: enabled && isPresetVersion && !!filtered.data && !presetInFiltered,
+  });
+
   // Default the loader to the detected one, else to the loader of the newest version.
   useEffect(() => {
     if (!facets.data) return;
@@ -135,7 +169,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
         ? loader
         : prefer(facets.data.loaders, overview.detected.loader, facets.data.versions.data[0]?.loaders[0]);
     if (wanted !== loader) setLoader(wanted);
-  }, [facets.data, loader]);
+  }, [facets.data, loader, overview.detected.loader]);
 
   // Default the Minecraft version to the detected one, else the newest, then pick a pack version.
   useEffect(() => {
@@ -151,13 +185,22 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
       return;
     }
 
-    const versions = data.versions.data;
-    if (!versionId || !versions.some((version) => version.id === versionId)) {
-      setVersionId(defaultVersion(versions)?.id ?? null);
+    const list = data.versions.data;
+    if (isPresetVersion) {
+      return;
     }
-  }, [filtered.data, gameVersion, versionId]);
+    if (!versionId || !list.some((version) => version.id === versionId)) {
+      setVersionId(defaultVersion(list)?.id ?? null);
+    }
+  }, [filtered.data, gameVersion, versionId, isPresetVersion, overview.detected.minecraftVersion]);
 
-  const versions = filtered.data?.versions.data ?? [];
+  const versions = useMemo(() => {
+    if (isPresetVersion && !presetInFiltered && presetVersion.data?.version) {
+      return [presetVersion.data.version, ...filteredVersions];
+    }
+    return filteredVersions;
+  }, [isPresetVersion, presetInFiltered, presetVersion.data?.version, filteredVersions]);
+
   const selectedVersion = versions.find((version) => version.id === versionId) ?? null;
   const minecraftVersion = gameVersion ?? selectedVersion?.gameVersions[0] ?? null;
 
@@ -228,10 +271,16 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
     !!overview.detected.minecraftVersion &&
     !!minecraftVersion &&
     overview.detected.minecraftVersion !== minecraftVersion;
-  const resolving = facets.isLoading || filtered.isLoading || (filtered.isFetching && !selectedVersion);
+  const queryError =
+    facets.error ?? filtered.error ?? (isPresetVersion && !presetInFiltered ? presetVersion.error : null);
+  const resolving =
+    facets.isLoading ||
+    filtered.isLoading ||
+    (isPresetVersion && !presetInFiltered && presetVersion.isLoading) ||
+    (filtered.isFetching && !selectedVersion);
 
   const doInstall = async () => {
-    if (!target || !selectedVersion) return;
+    if (!target || !selectedVersion || serverBusy) return;
 
     setLoading(true);
     try {
@@ -244,6 +293,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
         dockerImage: canChangeImage && dockerImage && dockerImage !== overview.currentImage ? dockerImage : undefined,
       });
 
+      void queryClient.invalidateQueries({ queryKey: modpackQueryKeys.overview(server.uuid) });
       addToast(tExt('pages.server.modpacks.install.toast', { name: target.name }), 'success');
       onClose();
       navigate(`/server/${server.uuidShort}`);
@@ -275,6 +325,8 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
       }
     >
       <Stack gap='md'>
+        {queryError && <Alert color='red'>{httpErrorToHuman(queryError)}</Alert>}
+
         <SimpleGrid cols={{ base: 1, sm: 2 }}>
           <Select
             withAsterisk
@@ -312,7 +364,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
           onChange={setVersionId}
           disabled={!filtered.data || versionOptions.length === 0}
           error={
-            filtered.data && versionOptions.length === 0
+            filtered.data && !resolving && versionOptions.length === 0
               ? tExt('pages.server.modpacks.install.noVersions', {})
               : undefined
           }
@@ -335,7 +387,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
               {
                 value: 'wipe',
                 label: tExt('pages.server.modpacks.install.modes.wipe', {}),
-                disabled: !overview.allowCleanInstall || !canWipe,
+                disabled: !canCleanInstall,
               },
             ]}
           />
@@ -377,13 +429,15 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
           label={tExt('pages.server.modpacks.install.acceptEula', {}).md()}
         />
 
-        {(loaderChanged ||
+        {(serverBusy ||
+          loaderChanged ||
           versionChanged ||
           target?.clientOnly ||
           imageMismatch ||
           selectedVersion?.downloadable === false) && (
           <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
             <Stack gap={4}>
+              {serverBusy && <Text size='sm'>{tExt('pages.server.modpacks.install.warnings.serverBusy', {})}</Text>}
               {target?.clientOnly && (
                 <Text size='sm'>{tExt('pages.server.modpacks.install.warnings.clientOnly', {})}</Text>
               )}
@@ -428,7 +482,12 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
             color={mode === 'wipe' ? 'red' : 'blue'}
             leftSection={<FontAwesomeIcon icon={faDownload} />}
             loading={loading || resolving}
-            disabled={!selectedVersion || !selectedVersion.downloadable || (mode === 'wipe' ? !canWipe : !canReplace)}
+            disabled={
+              serverBusy ||
+              !selectedVersion ||
+              !selectedVersion.downloadable ||
+              (mode === 'wipe' ? !canCleanInstall : !canReplace)
+            }
             onClick={doInstall}
           >
             {tExt('pages.server.modpacks.install.submit', {})}

@@ -5,13 +5,16 @@ import Button from '@/elements/buttons/Button.tsx';
 import { ServerCan } from '@/elements/Can.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import Card from '@/elements/data-display/Card.tsx';
+import ConditionalTooltip from '@/elements/overlays/ConditionalTooltip.tsx';
 import Tooltip from '@/elements/overlays/Tooltip.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Text from '@/elements/typography/Text.tsx';
+import { useServerStore } from '@/stores/server.ts';
 import type { ModpackSummary } from '../../../lib/schemas.ts';
 import LoaderBadge from '../../../components/LoaderBadge.tsx';
 import ModpackIcon from '../../../components/ModpackIcon.tsx';
 import { compactNumber, gameVersionRange } from '../../../lib/format.ts';
+import { isServerBusy } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
 interface Props {
@@ -23,6 +26,8 @@ interface Props {
 
 export default function ModpackCard({ modpack, installed, onOpen, onInstall }: Props) {
   const { t: tExt } = useExtTranslations();
+  const { server } = useServerStore();
+  const serverBusy = isServerBusy(server.status);
   const range = gameVersionRange(modpack.gameVersions);
 
   return (
@@ -102,18 +107,24 @@ export default function ModpackCard({ modpack, installed, onOpen, onInstall }: P
               </Text>
             )}
           </Group>
-          <ServerCan action='modpacks.install'>
-            <Button
-              size='xs'
-              variant='light'
-              leftSection={<FontAwesomeIcon icon={faDownload} />}
-              onClick={(event) => {
-                event.stopPropagation();
-                onInstall();
-              }}
+          <ServerCan action={['modpacks.install', 'settings.install']}>
+            <ConditionalTooltip
+              enabled={serverBusy}
+              label={tExt('pages.server.modpacks.install.warnings.serverBusy', {})}
             >
-              {tExt('pages.server.modpacks.card.install', {})}
-            </Button>
+              <Button
+                size='xs'
+                variant='light'
+                disabled={serverBusy}
+                leftSection={<FontAwesomeIcon icon={faDownload} />}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onInstall();
+                }}
+              >
+                {tExt('pages.server.modpacks.card.install', {})}
+              </Button>
+            </ConditionalTooltip>
           </ServerCan>
         </Group>
       </Stack>

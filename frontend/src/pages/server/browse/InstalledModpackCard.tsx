@@ -1,12 +1,22 @@
-import { faArrowsRotate, faArrowUpRightFromSquare, faCircleCheck, faCircleUp } from '@fortawesome/free-solid-svg-icons';
+import {
+  faArrowsRotate,
+  faArrowUpRightFromSquare,
+  faCircleCheck,
+  faCircleExclamation,
+  faCircleUp,
+  faTriangleExclamation,
+} from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Group, Stack } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
+import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import { ServerCan } from '@/elements/Can.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import Card from '@/elements/data-display/Card.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
+import ConditionalTooltip from '@/elements/overlays/ConditionalTooltip.tsx';
+import Tooltip from '@/elements/overlays/Tooltip.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import { useServerStore } from '@/stores/server.ts';
@@ -16,7 +26,9 @@ import getVersions from '../../../api/server/getVersions.ts';
 import LoaderBadge from '../../../components/LoaderBadge.tsx';
 import ModpackIcon from '../../../components/ModpackIcon.tsx';
 import ProviderMark from '../../../components/ProviderMark.tsx';
+import ReleaseTypeBadge from '../../../components/ReleaseTypeBadge.tsx';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
+import { isServerBusy } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
 interface Props {
@@ -29,8 +41,10 @@ interface Props {
 export default function InstalledModpackCard({ installed, providerAvailable, onView, onInstall }: Props) {
   const { t: tExt } = useExtTranslations();
   const { server } = useServerStore();
+  const serverBusy = isServerBusy(server.status);
 
-  // Newest version for the installed loader and Minecraft version.
+  // Recent versions for the installed loader and Minecraft version so we can fall back to the
+  // newest downloadable version if the very latest blocks third-party downloads.
   const latest = useQuery({
     queryKey: [
       ...modpackQueryKeys.versions(server.uuid, installed.source, installed.projectId),
@@ -41,15 +55,20 @@ export default function InstalledModpackCard({ installed, providerAvailable, onV
     queryFn: () =>
       getVersions(server.uuid, installed.source, installed.projectId, {
         page: 1,
-        perPage: 1,
+        perPage: 10,
         loader: installed.loader,
         gameVersion: installed.minecraftVersion,
       }),
     enabled: providerAvailable,
   });
 
-  const newest = latest.data?.versions.data[0] ?? null;
-  const updateAvailable = !!newest && newest.id !== installed.versionId && newest.downloadable;
+  const versions = latest.data?.versions.data ?? [];
+  const newest = versions[0] ?? null;
+  const newestDownloadable = versions.find((version) => version.downloadable) ?? null;
+  const updateTarget = newestDownloadable && newestDownloadable.id !== installed.versionId ? newestDownloadable : null;
+  const updateAvailable = !!updateTarget;
+  const unavailableUpdate = !!newest && newest.id !== installed.versionId && !newest.downloadable && !updateAvailable;
+  const upToDate = !!newest && newest.id === installed.versionId;
 
   return (
     <Card p='md' mb='md' leftStripeClassName={updateAvailable ? 'bg-blue-500' : 'bg-green-600'}>
@@ -93,11 +112,37 @@ export default function InstalledModpackCard({ installed, providerAvailable, onV
                 <Text size='sm' c='dimmed'>
                   {tExt('pages.server.modpacks.installed.checking', {})}
                 </Text>
-              ) : updateAvailable && newest ? (
-                <Badge color='blue' variant='light' size='lg' leftSection={<FontAwesomeIcon icon={faCircleUp} />}>
-                  {tExt('pages.server.modpacks.installed.updateAvailable', { version: newest.name })}
-                </Badge>
-              ) : newest ? (
+              ) : latest.error ? (
+                <Tooltip label={httpErrorToHuman(latest.error)}>
+                  <Badge
+                    color='red'
+                    variant='light'
+                    size='lg'
+                    leftSection={<FontAwesomeIcon icon={faCircleExclamation} />}
+                  >
+                    {tExt('pages.server.modpacks.installed.checkFailed', {})}
+                  </Badge>
+                </Tooltip>
+              ) : updateAvailable && updateTarget ? (
+                <Group gap={6}>
+                  <Badge color='blue' variant='light' size='lg' leftSection={<FontAwesomeIcon icon={faCircleUp} />}>
+                    {tExt('pages.server.modpacks.installed.updateAvailable', { version: updateTarget.name })}
+                  </Badge>
+                  <ReleaseTypeBadge releaseType={updateTarget.releaseType} />
+                </Group>
+              ) : unavailableUpdate && newest ? (
+                <Group gap={6}>
+                  <Badge
+                    color='yellow'
+                    variant='light'
+                    size='lg'
+                    leftSection={<FontAwesomeIcon icon={faTriangleExclamation} />}
+                  >
+                    {tExt('pages.server.modpacks.installed.updateUnavailable', { version: newest.name })}
+                  </Badge>
+                  <ReleaseTypeBadge releaseType={newest.releaseType} />
+                </Group>
+              ) : upToDate ? (
                 <Badge color='green' variant='light' size='lg' leftSection={<FontAwesomeIcon icon={faCircleCheck} />}>
                   {tExt('pages.server.modpacks.installed.upToDate', {})}
                 </Badge>
@@ -112,22 +157,28 @@ export default function InstalledModpackCard({ installed, providerAvailable, onV
               </Button>
             )}
             {providerAvailable && (
-              <ServerCan action='modpacks.install'>
-                <Button
-                  color='blue'
-                  leftSection={<FontAwesomeIcon icon={updateAvailable ? faCircleUp : faArrowsRotate} />}
-                  onClick={() =>
-                    onInstall({
-                      loader: installed.loader,
-                      gameVersion: installed.minecraftVersion,
-                      versionId: updateAvailable && newest ? newest.id : installed.versionId,
-                    })
-                  }
+              <ServerCan action={['modpacks.install', 'settings.install']}>
+                <ConditionalTooltip
+                  enabled={serverBusy}
+                  label={tExt('pages.server.modpacks.install.warnings.serverBusy', {})}
                 >
-                  {updateAvailable
-                    ? tExt('pages.server.modpacks.installed.update', {})
-                    : tExt('pages.server.modpacks.installed.reinstall', {})}
-                </Button>
+                  <Button
+                    color='blue'
+                    disabled={serverBusy}
+                    leftSection={<FontAwesomeIcon icon={updateAvailable ? faCircleUp : faArrowsRotate} />}
+                    onClick={() =>
+                      onInstall({
+                        loader: installed.loader,
+                        gameVersion: installed.minecraftVersion,
+                        versionId: updateAvailable && updateTarget ? updateTarget.id : installed.versionId,
+                      })
+                    }
+                  >
+                    {updateAvailable
+                      ? tExt('pages.server.modpacks.installed.update', {})
+                      : tExt('pages.server.modpacks.installed.reinstall', {})}
+                  </Button>
+                </ConditionalTooltip>
               </ServerCan>
             )}
           </Group>

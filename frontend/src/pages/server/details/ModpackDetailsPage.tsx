@@ -27,6 +27,7 @@ import Card from '@/elements/data-display/Card.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Spinner from '@/elements/feedback/Spinner.tsx';
 import Tabs from '@/elements/layout/Tabs.tsx';
+import ConditionalTooltip from '@/elements/overlays/ConditionalTooltip.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import Title from '@/elements/typography/Title.tsx';
@@ -38,6 +39,7 @@ import ProviderMark from '../../../components/ProviderMark.tsx';
 import { compactNumber } from '../../../lib/format.ts';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
 import { type ModpackDetails, type Overview, providerSchema } from '../../../lib/schemas.ts';
+import { isServerBusy, safeExternalUrl } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 import { type InstallTarget, presetFromVersion } from '../modals/InstallModpackModal.tsx';
 import GalleryTab from './GalleryTab.tsx';
@@ -129,6 +131,12 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
   }
 
   const modpack: ModpackDetails = details.data;
+  const serverBusy = isServerBusy(server.status);
+  const safeModpackUrl = safeExternalUrl(modpack.url);
+  const safeLinks = modpack.links.flatMap((link) => {
+    const url = safeExternalUrl(link.url);
+    return url ? [{ ...link, url }] : [];
+  });
   const installed =
     overview.installed?.source === modpack.provider && overview.installed.projectId === modpack.id
       ? overview.installed
@@ -183,20 +191,28 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
           </Group>
 
           <Stack gap='xs' align='stretch'>
-            <ServerCan action='modpacks.install'>
-              <Button
-                size='md'
-                color='blue'
-                leftSection={<FontAwesomeIcon icon={faDownload} />}
-                onClick={() => onInstall(target)}
+            <ServerCan action={['modpacks.install', 'settings.install']}>
+              <ConditionalTooltip
+                enabled={serverBusy}
+                label={tExt('pages.server.modpacks.install.warnings.serverBusy', {})}
               >
-                {tExt('pages.server.modpacks.details.install', {})}
-              </Button>
+                <Button
+                  size='md'
+                  color='blue'
+                  disabled={serverBusy}
+                  leftSection={<FontAwesomeIcon icon={faDownload} />}
+                  onClick={() => onInstall(target)}
+                >
+                  {tExt('pages.server.modpacks.details.install', {})}
+                </Button>
+              </ConditionalTooltip>
             </ServerCan>
-            <Anchor href={modpack.url} target='_blank' rel='noopener noreferrer' size='sm' ta='center'>
-              <FontAwesomeIcon icon={faArrowUpRightFromSquare} />{' '}
-              {tExt('pages.server.modpacks.details.openOn', { provider: tExt(`providers.${modpack.provider}`, {}) })}
-            </Anchor>
+            {safeModpackUrl && (
+              <Anchor href={safeModpackUrl} target='_blank' rel='noopener noreferrer' size='sm' ta='center'>
+                <FontAwesomeIcon icon={faArrowUpRightFromSquare} />{' '}
+                {tExt('pages.server.modpacks.details.openOn', { provider: tExt(`providers.${modpack.provider}`, {}) })}
+              </Anchor>
+            )}
           </Stack>
         </Group>
 
@@ -226,14 +242,14 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
               </Stat>
             )}
           </Group>
-          {modpack.links.length > 0 && (
+          {safeLinks.length > 0 && (
             <Group gap='sm'>
-              {modpack.links.map((link) => {
+              {safeLinks.map((link, index) => {
                 const kind = (Object.keys(LINK_ICONS) as LinkKind[]).find((value) => value === link.kind) ?? 'website';
 
                 return (
                   <Anchor
-                    key={`${link.kind}-${link.url}`}
+                    key={`${index}-${link.kind}-${link.url}`}
                     href={link.url}
                     target='_blank'
                     rel='noopener noreferrer'
@@ -266,7 +282,7 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
         value={tab}
         onChange={(value) =>
           navigate(
-            `${basePath}/${modpack.provider}/${projectId}${value && value !== 'description' ? `/${value}` : ''}`,
+            `${basePath}/${encodeURIComponent(modpack.provider)}/${encodeURIComponent(projectId)}${value && value !== 'description' ? `/${value}` : ''}`,
             {
               replace: true,
             },

@@ -1,6 +1,7 @@
 const root = ['extensions', 'dev.caloptreyx.modpacks'] as const;
 
 export const modpackQueryKeys = {
+  all: () => root,
   overview: (serverUuid: string) => [...root, 'server', serverUuid, 'overview'] as const,
   search: (serverUuid: string) => [...root, 'server', serverUuid, 'search'] as const,
   filters: (serverUuid: string, provider: string) => [...root, 'server', serverUuid, 'filters', provider] as const,

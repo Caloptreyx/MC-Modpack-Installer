@@ -80,8 +80,10 @@ const translations = defineTranslations({
             version: 'Version {version}',
             installedAt: 'Installed',
             updateAvailable: 'Update available: {version}',
+            updateUnavailable: 'Update {version} blocks third-party downloads',
             upToDate: 'Up to date',
             checking: 'Checking for updates…',
+            checkFailed: 'Could not check for updates',
             update: 'Update',
             reinstall: 'Reinstall',
             view: 'View',
@@ -181,6 +183,7 @@ const translations = defineTranslations({
               versionChange: 'The server changes from Minecraft **{current}** to **{next}**.',
               clientOnly: 'This modpack is marked as client-only and will most likely not run on a server.',
               notDownloadable: 'The author does not allow third-party downloads of this version.',
+              serverBusy: 'The server is currently installing or restoring a backup.',
             },
             notice:
               'The server is stopped and reinstalled with this modpack. Installation progress is shown in the console.',

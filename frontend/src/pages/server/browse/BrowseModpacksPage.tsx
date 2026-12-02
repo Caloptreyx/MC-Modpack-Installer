@@ -3,7 +3,7 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Group, SimpleGrid, Skeleton, Stack } from '@mantine/core';
 import { useDebouncedValue } from '@mantine/hooks';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
@@ -73,6 +73,7 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
 
   const [search, setSearch] = useState(query);
   const [debouncedSearch] = useDebouncedValue(search, 350);
+  const lastSyncedQuery = useRef(query);
 
   const update = (patch: Record<string, string | null>, resetPage = true) => {
     setParams(
@@ -90,7 +91,17 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
   };
 
   useEffect(() => {
-    if (debouncedSearch !== query) update({ q: debouncedSearch });
+    if (query !== lastSyncedQuery.current) {
+      lastSyncedQuery.current = query;
+      setSearch(query);
+    }
+  }, [query]);
+
+  useEffect(() => {
+    if (debouncedSearch !== lastSyncedQuery.current) {
+      lastSyncedQuery.current = debouncedSearch;
+      update({ q: debouncedSearch });
+    }
   }, [debouncedSearch]);
 
   const filters = useQuery({
@@ -128,7 +139,11 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
         <InstalledModpackCard
           installed={installed}
           providerAvailable={available(installed.source)}
-          onView={() => navigate(`/server/${server.uuidShort}/modpacks/${installed.source}/${installed.projectId}`)}
+          onView={() =>
+            navigate(
+              `/server/${server.uuidShort}/modpacks/${encodeURIComponent(installed.source)}/${encodeURIComponent(installed.projectId)}`,
+            )
+          }
           onInstall={(preset) =>
             onInstall({
               provider: installed.source,
@@ -247,6 +262,7 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
                 color='gray'
                 leftSection={<FontAwesomeIcon icon={faFilterCircleXmark} />}
                 onClick={() => {
+                  lastSyncedQuery.current = '';
                   setSearch('');
                   update({ q: null, loader: null, version: null, category: null, match: null });
                 }}
@@ -266,7 +282,7 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
             <Skeleton key={index} height={176} radius='md' />
           ))}
         </SimpleGrid>
-      ) : results.data.total === 0 ? (
+      ) : results.data.total === 0 || results.data.data.length === 0 ? (
         <EmptyState
           icon={faBoxOpen}
           title={tExt('pages.server.modpacks.browse.empty.title', {})}
@@ -286,7 +302,11 @@ export default function BrowseModpacksPage({ overview, onInstall }: Props) {
                 key={`${modpack.provider}-${modpack.id}`}
                 modpack={modpack}
                 installed={installed?.source === modpack.provider && installed.projectId === modpack.id}
-                onOpen={() => navigate(`/server/${server.uuidShort}/modpacks/${modpack.provider}/${modpack.id}`)}
+                onOpen={() =>
+                  navigate(
+                    `/server/${server.uuidShort}/modpacks/${encodeURIComponent(modpack.provider)}/${encodeURIComponent(modpack.id)}`,
+                  )
+                }
                 onInstall={() =>
                   onInstall({
                     provider: modpack.provider,

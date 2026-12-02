@@ -38,8 +38,8 @@ export default function AdminConfigurationPage() {
   });
 
   const [settings, setSettings] = useState<AdminSettings | null>(null);
-  // undefined keeps the stored key, '' removes it
-  const [apiKey, setApiKey] = useState<string | undefined>(undefined);
+  const [apiKey, setApiKey] = useState('');
+  const [removingKey, setRemovingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [verifying, setVerifying] = useState(false);
 
@@ -47,20 +47,22 @@ export default function AdminConfigurationPage() {
     if (data) setSettings(data);
   }, [data]);
 
-  if (isLoading) {
+  if (error) {
+    return <Alert color='red'>{httpErrorToHuman(error)}</Alert>;
+  }
+  if (isLoading || !settings) {
     return (
       <Center py='lg'>
         <Spinner />
       </Center>
     );
   }
-  if (error || !settings) {
-    return <Alert color='red'>{error ? httpErrorToHuman(error) : null}</Alert>;
-  }
 
   const update = (patch: Partial<AdminSettings>) => setSettings({ ...settings, ...patch });
-  const keyRemoved = apiKey === '';
-  const keyConfigured = settings.curseforgeConfigured && !keyRemoved;
+  const trimmedApiKey = apiKey.trim();
+  const keyConfigured = settings.curseforgeConfigured && !removingKey;
+  const trimmedImage = settings.installerImage.trim();
+  const validInstallerImage = trimmedImage.length > 0 && !/\s/.test(trimmedImage);
 
   const doSave = async () => {
     setSaving(true);
@@ -68,14 +70,20 @@ export default function AdminConfigurationPage() {
       const saved = await updateSettings({
         modrinthEnabled: settings.modrinthEnabled,
         curseforgeEnabled: settings.curseforgeEnabled,
-        curseforgeApiKey: apiKey,
+        curseforgeApiKey: removingKey ? '' : trimmedApiKey || undefined,
         allowCleanInstall: settings.allowCleanInstall,
-        installerImage: settings.installerImage,
+        installerImage: trimmedImage,
         excludedMods: settings.excludedMods,
       });
       setSettings(saved);
-      setApiKey(undefined);
+      setApiKey('');
+      setRemovingKey(false);
       queryClient.setQueryData(modpackQueryKeys.adminSettings(), saved);
+      // Invalidate server overview/filter queries so CurseForge availability updates everywhere.
+      void queryClient.invalidateQueries({
+        queryKey: modpackQueryKeys.all(),
+        predicate: (query) => query.queryKey[2] !== 'admin',
+      });
       addToast(tExt('pages.admin.modpacks.toast.saved', {}), 'success');
     } catch (err) {
       addToast(httpErrorToHuman(err), 'error');
@@ -87,7 +95,7 @@ export default function AdminConfigurationPage() {
   const doVerify = async () => {
     setVerifying(true);
     try {
-      await verifyCurseforgeKey(apiKey || undefined);
+      await verifyCurseforgeKey(trimmedApiKey || undefined);
       addToast(tExt('pages.admin.modpacks.providers.verified', {}), 'success');
     } catch (err) {
       addToast(httpErrorToHuman(err), 'error');
@@ -148,15 +156,19 @@ export default function AdminConfigurationPage() {
                     </Text>
                   }
                   placeholder={tExt('pages.admin.modpacks.providers.apiKeyPlaceholder', {})}
-                  value={apiKey ?? ''}
+                  value={apiKey}
                   disabled={!canManage}
-                  onChange={(event) => setApiKey(event.target.value || undefined)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setApiKey(next);
+                    if (next.trim()) setRemovingKey(false);
+                  }}
                 />
                 <Group gap='sm'>
                   <Button
                     variant='default'
                     loading={verifying}
-                    disabled={!canManage || (!apiKey && !keyConfigured)}
+                    disabled={!canManage || (!trimmedApiKey && !keyConfigured)}
                     onClick={doVerify}
                   >
                     {tExt('pages.admin.modpacks.providers.verify', {})}
@@ -166,8 +178,11 @@ export default function AdminConfigurationPage() {
                       variant='subtle'
                       color='red'
                       leftSection={<FontAwesomeIcon icon={faTrash} />}
-                      disabled={!canManage || keyRemoved}
-                      onClick={() => setApiKey('')}
+                      disabled={!canManage || removingKey}
+                      onClick={() => {
+                        setApiKey('');
+                        setRemovingKey(true);
+                      }}
                     >
                       {tExt('pages.admin.modpacks.providers.remove', {})}
                     </Button>
@@ -195,19 +210,24 @@ export default function AdminConfigurationPage() {
               disabled={!canManage}
               onChange={(event) => update({ installerImage: event.target.value })}
             />
-            <TagsInput
-              label={tExt('pages.admin.modpacks.installation.excludedMods', {})}
-              description={tExt('pages.admin.modpacks.installation.excludedModsDescription', {})}
-              value={settings.excludedMods}
-              onChange={(excludedMods) => update({ excludedMods })}
-            />
+            <fieldset disabled={!canManage} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+              <TagsInput
+                label={tExt('pages.admin.modpacks.installation.excludedMods', {})}
+                description={tExt('pages.admin.modpacks.installation.excludedModsDescription', {})}
+                allowReordering={canManage}
+                value={settings.excludedMods}
+                onChange={(excludedMods) => {
+                  if (canManage) update({ excludedMods });
+                }}
+              />
+            </fieldset>
           </Stack>
         </Tabs.Panel>
       </Tabs>
 
       <Group justify='flex-end'>
         <AdminCan action='modpacks.manage' cantSave>
-          <Button onClick={doSave} loading={saving} disabled={!settings.installerImage.trim()}>
+          <Button onClick={doSave} loading={saving} disabled={!validInstallerImage}>
             {tExt('pages.admin.modpacks.button.save', {})}
           </Button>
         </AdminCan>

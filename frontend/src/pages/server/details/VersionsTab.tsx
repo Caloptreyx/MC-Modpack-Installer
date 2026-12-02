@@ -33,6 +33,7 @@ import {
   type ReleaseType,
   releaseTypeSchema,
 } from '../../../lib/schemas.ts';
+import { isServerBusy } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 import ChangelogModal from './ChangelogModal.tsx';
 
@@ -48,6 +49,7 @@ interface Props {
 export default function VersionsTab({ modpack, overview, onInstall }: Props) {
   const { t: tExt } = useExtTranslations();
   const { server } = useServerStore();
+  const serverBusy = isServerBusy(server.status);
 
   const [loaderFilter, setLoaderFilter] = useState<Loader | null>(null);
   const [gameVersionFilter, setGameVersionFilter] = useState<string | null>(null);
@@ -233,15 +235,19 @@ export default function VersionsTab({ modpack, overview, onInstall }: Props) {
                     <FontAwesomeIcon icon={faFileLines} />
                   </ActionIcon>
                 </Tooltip>
-                <ServerCan action='modpacks.install'>
+                <ServerCan action={['modpacks.install', 'settings.install']}>
                   <ConditionalTooltip
-                    enabled={!version.downloadable}
-                    label={tExt('pages.server.modpacks.versions.notDownloadable', {})}
+                    enabled={!version.downloadable || serverBusy}
+                    label={
+                      !version.downloadable
+                        ? tExt('pages.server.modpacks.versions.notDownloadable', {})
+                        : tExt('pages.server.modpacks.install.warnings.serverBusy', {})
+                    }
                   >
                     <Button
                       size='xs'
                       variant='light'
-                      disabled={!version.downloadable}
+                      disabled={!version.downloadable || serverBusy}
                       leftSection={<FontAwesomeIcon icon={faDownload} />}
                       onClick={() => onInstall(version)}
                     >
