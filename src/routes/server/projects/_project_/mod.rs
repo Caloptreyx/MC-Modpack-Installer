@@ -9,7 +9,7 @@ mod get {
     use serde::Serialize;
     use shared::{
         ApiError, GetState,
-        models::user::GetPermissionManager,
+        models::user::{GetPermissionManager, GetUser},
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
@@ -24,6 +24,7 @@ mod get {
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -43,10 +44,16 @@ mod get {
     ))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         Path((_server, provider, project)): Path<(String, String, String)>,
     ) -> ApiResponseResult {
         permissions.has_server_permission("modpacks.read")?;
+
+        state
+            .cache
+            .ratelimit("modpacks/details", 60, 60, user.uuid.to_string())
+            .await?;
 
         let (_, modpack) = super::super::resolve(&state, &provider, &project).await?;
 

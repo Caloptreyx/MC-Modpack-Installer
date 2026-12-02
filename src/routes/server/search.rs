@@ -8,7 +8,10 @@ mod get {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::{Pagination, user::GetPermissionManager},
+        models::{
+            Pagination,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::{IntoParams, ToSchema};
@@ -22,7 +25,7 @@ mod get {
     pub struct Params {
         #[garde(skip)]
         provider: Provider,
-        #[garde(range(min = 1))]
+        #[garde(range(min = 1, max = 10_000))]
         #[serde(default = "Pagination::default_page")]
         page: i64,
         #[garde(range(min = 1, max = 50))]
@@ -59,6 +62,7 @@ mod get {
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
         (status = SERVICE_UNAVAILABLE, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -69,16 +73,22 @@ mod get {
     ))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         Query(params): Query<Params>,
     ) -> ApiResponseResult {
+        permissions.has_server_permission("modpacks.read")?;
+
+        state
+            .cache
+            .ratelimit("modpacks/search", 60, 60, user.uuid.to_string())
+            .await?;
+
         if let Err(errors) = shared::utils::validate_data(&params) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-
-        permissions.has_server_permission("modpacks.read")?;
 
         let settings = crate::settings::load(&state).await?;
         let client = Client::new(&settings, params.provider)?;
@@ -106,4 +116,27 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
     OpenApiRouter::new()
         .routes(routes!(get::route))
         .with_state(state.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get::Params;
+    use garde::Validate;
+
+    #[test]
+    fn page_is_bounded_to_prevent_overflow() {
+        let ok: Params = serde_json::from_str(r#"{"provider":"modrinth","page":10000,"per_page":20}"#).unwrap();
+        assert!(ok.validate().is_ok());
+
+        let too_high: Params =
+            serde_json::from_str(r#"{"provider":"modrinth","page":10001,"per_page":20}"#).unwrap();
+        assert!(too_high.validate().is_err());
+
+        let huge: Params = serde_json::from_str(&format!(
+            r#"{{"provider":"modrinth","page":{},"per_page":20}}"#,
+            i64::MAX
+        ))
+        .unwrap();
+        assert!(huge.validate().is_err());
+    }
 }

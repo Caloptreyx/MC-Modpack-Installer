@@ -12,13 +12,22 @@ mod post {
     use shared::{
         ApiError, GetState,
         models::{
-            UpdatableModel,
-            server::{GetServer, GetServerActivityLogger, UpdateServerOptions},
-            user::GetPermissionManager,
+            ByUuid, UpdatableModel,
+            server::{GetServer, GetServerActivityLogger, Server, ServerStatus, UpdateServerOptions},
+            user::{GetPermissionManager, GetUser},
         },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
+
+    /// Only active transitional operations block starting a new install; a server
+    /// stuck in `InstallFailed` (or `BackupRestoreFailed`) must be allowed to retry.
+    fn is_busy_status(status: Option<ServerStatus>) -> bool {
+        matches!(
+            status,
+            Some(ServerStatus::Installing | ServerStatus::RestoringBackup)
+        )
+    }
 
     /// Core permissions an install needs besides `modpacks.install`, matching the core routes: the
     /// extension's permission never stands in for a core one. Both modes run the server's install
@@ -66,6 +75,7 @@ mod post {
         (status = CONFLICT, body = ApiError),
         (status = EXPECTATION_FAILED, body = ApiError),
         (status = UNPROCESSABLE_ENTITY, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -75,23 +85,29 @@ mod post {
     ), request_body = inline(Payload))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         mut server: GetServer,
         activity_logger: GetServerActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_server_permission("modpacks.install")?;
+        for permission in core_permissions(data.mode) {
+            permissions.has_server_permission(permission)?;
+        }
+
+        state
+            .cache
+            .ratelimit("modpacks/install", 5, 60, user.uuid.to_string())
+            .await?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_server_permission("modpacks.install")?;
-        for permission in core_permissions(data.mode) {
-            permissions.has_server_permission(permission)?;
-        }
-
-        if server.status.is_some() {
+        if is_busy_status(server.status) {
             return ApiResponse::error("the server is already installing or restoring a backup")
                 .with_status(StatusCode::CONFLICT)
                 .ok();
@@ -107,6 +123,16 @@ mod post {
         let client = Client::new(&settings, data.provider)?;
         let project = client.project(&state, &data.project_id).await?;
         let pack = client.pack_file(&project, &data.version_id).await?;
+
+        // Re-check server status from DB after slow upstream fetches (closes TOCTOU window).
+        let fresh = Server::by_uuid(&state.database, server.uuid).await?;
+        if is_busy_status(fresh.status) {
+            return ApiResponse::error("the server is already installing or restoring a backup")
+                .with_status(StatusCode::CONFLICT)
+                .ok();
+        }
+        server.status = fresh.status;
+        server.image = fresh.image;
 
         let docker_image = data
             .docker_image
@@ -144,8 +170,24 @@ mod post {
         // Run to completion even if the client disconnects: the install
         // commits the server status and starts the Wings reinstall together.
         tokio::spawn(async move {
-            if let Some(image) = &docker_image {
-                server
+            let previous_image = server.image.clone();
+            let cleared_status = if let Some(failed_status) = server.status {
+                if !server
+                    .try_set_status(state.database.write(), Some(failed_status), None)
+                    .await?
+                {
+                    return ApiResponse::error("the server is already installing or restoring a backup")
+                        .with_status(StatusCode::CONFLICT)
+                        .ok();
+                }
+                Server::invalidate_cached(&state.database, server.uuid).await;
+                Some(failed_status)
+            } else {
+                None
+            };
+
+            if let Some(image) = &docker_image
+                && let Err(err) = server
                     .update(
                         &state,
                         UpdateServerOptions {
@@ -153,12 +195,45 @@ mod post {
                             ..Default::default()
                         },
                     )
-                    .await?;
+                    .await
+            {
+                if let Some(prev_status) = cleared_status {
+                    let _ = server
+                        .try_set_status(state.database.write(), None, Some(prev_status))
+                        .await;
+                    Server::invalidate_cached(&state.database, server.uuid).await;
+                }
+                return Err(err.into());
             }
 
-            server
-                .install(&state, data.mode == InstallMode::Wipe, Some(script))
-                .await?;
+            // Always pass truncate_directory = false; wipe mode is executed inside install.py
+            // only AFTER pack.zip, mod files, and loader artifacts finish staging & verification.
+            if let Err(err) = server.install(&state, false, Some(script)).await {
+                if docker_image.is_some()
+                    && let Err(rollback_err) = server
+                        .update(
+                            &state,
+                            UpdateServerOptions {
+                                image: Some(previous_image),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                {
+                    tracing::error!(
+                        server = %server.uuid,
+                        error = %rollback_err,
+                        "failed to roll back docker_image after install error"
+                    );
+                }
+                if let Some(prev_status) = cleared_status {
+                    let _ = server
+                        .try_set_status(state.database.write(), None, Some(prev_status))
+                        .await;
+                    Server::invalidate_cached(&state.database, server.uuid).await;
+                }
+                return Err(err.into());
+            }
 
             activity_logger
                 .log(
@@ -189,7 +264,7 @@ mod post {
 
     #[cfg(test)]
     mod tests {
-        use super::{InstallMode, core_permissions};
+        use super::{InstallMode, ServerStatus, core_permissions, is_busy_status};
 
         #[test]
         fn every_install_mode_needs_core_permissions() {
@@ -198,6 +273,15 @@ mod post {
                 ["settings.install", "files.create", "files.delete"]
             );
             assert_eq!(core_permissions(InstallMode::Wipe), ["settings.install"]);
+        }
+
+        #[test]
+        fn only_active_transitional_statuses_block_install() {
+            assert!(is_busy_status(Some(ServerStatus::Installing)));
+            assert!(is_busy_status(Some(ServerStatus::RestoringBackup)));
+            assert!(!is_busy_status(Some(ServerStatus::InstallFailed)));
+            assert!(!is_busy_status(Some(ServerStatus::BackupRestoreFailed)));
+            assert!(!is_busy_status(None));
         }
     }
 }

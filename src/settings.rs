@@ -81,13 +81,18 @@ impl SettingsDeserializeExt for ExtensionSettingsDataDeserializer {
         let defaults = ExtensionSettingsData::default();
 
         let curseforge_api_key = match deserializer.read_raw_setting("curseforge_api_key") {
-            Some(value) if !value.is_empty() => Some(
-                deserializer
-                    .database
-                    .decrypt_base64(value)
-                    .await?
-                    .to_string(),
-            ),
+            Some(value) if !value.is_empty() => {
+                match deserializer.database.decrypt_base64(value).await {
+                    Ok(decrypted) => Some(decrypted.to_string()),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to decrypt stored CurseForge API key; treating CurseForge as unconfigured"
+                        );
+                        None
+                    }
+                }
+            }
             _ => None,
         };
 

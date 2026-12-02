@@ -7,7 +7,7 @@ mod get {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::user::GetPermissionManager,
+        models::user::{GetPermissionManager, GetUser},
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::{IntoParams, ToSchema};
@@ -28,6 +28,7 @@ mod get {
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
         (status = SERVICE_UNAVAILABLE, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -38,10 +39,16 @@ mod get {
     ))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         Query(params): Query<Params>,
     ) -> ApiResponseResult {
         permissions.has_server_permission("modpacks.read")?;
+
+        state
+            .cache
+            .ratelimit("modpacks/filters", 60, 60, user.uuid.to_string())
+            .await?;
 
         let settings = crate::settings::load(&state).await?;
         let filters = Client::new(&settings, params.provider)?.filters(&state).await?;

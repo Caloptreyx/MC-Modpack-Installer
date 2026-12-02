@@ -70,7 +70,10 @@ mod put {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::{admin_activity::GetAdminActivityLogger, user::GetPermissionManager},
+        models::{
+            admin_activity::GetAdminActivityLogger,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
@@ -104,37 +107,56 @@ mod put {
         (status = OK, body = inline(Response)),
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), request_body = inline(Payload))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         activity_logger: GetAdminActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("modpacks.manage")?;
+
+        state
+            .cache
+            .ratelimit("modpacks/admin/settings", 20, 60, user.uuid.to_string())
+            .await?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_admin_permission("modpacks.manage")?;
-
         let installer_image = data.installer_image.trim().to_string();
-        if installer_image.chars().any(char::is_whitespace) {
-            return ApiResponse::error("the installer image must not contain whitespace")
+        if installer_image.is_empty() || installer_image.chars().any(char::is_whitespace) {
+            return ApiResponse::error("the installer image must be non-empty and must not contain whitespace")
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        let key_changed = data.curseforge_api_key.is_some();
+        let new_api_key = match data.curseforge_api_key {
+            Some(key) => {
+                // a pasted key with a trailing newline is not a valid header value
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    crate::providers::curseforge::api_key_header(trimmed)?;
+                    Some(Some(trimmed.to_string()))
+                }
+            }
+            None => None,
+        };
+
+        let key_changed = new_api_key.is_some();
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
         extension.modrinth_enabled = data.modrinth_enabled;
         extension.curseforge_enabled = data.curseforge_enabled;
-        if let Some(key) = data.curseforge_api_key {
-            // a pasted key with a trailing newline is not a valid header value
-            let key = key.trim();
-            extension.curseforge_api_key = (!key.is_empty()).then(|| key.to_string());
+        if let Some(key) = new_api_key {
+            extension.curseforge_api_key = key;
         }
         extension.allow_clean_install = data.allow_clean_install;
         extension.installer_image = installer_image;

@@ -3,8 +3,8 @@
 use super::{
     CACHE_TTL, CLIENT, Category, Filters, GalleryImage, LONG_CACHE_TTL, Loader, ModpackDetails,
     ModpackSummary, ModpackVersion, PackFile, ProjectLink, Provider, ReleaseType, SearchQuery,
-    SortMode, TextFormat, VersionDetails, fetch_json, is_https_url_on, non_empty, sort_game_versions,
-    sorted_loaders, user_error,
+    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, is_https_url_on,
+    non_empty, safe_http_url, sort_game_versions, sorted_loaders, user_error,
 };
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -231,6 +231,14 @@ pub async fn search(
     }
     if query.hide_client_only {
         facets.push(vec![
+            "environment:client_and_server".to_string(),
+            "environment:client_only_server_optional".to_string(),
+            "environment:server_only".to_string(),
+            "environment:server_only_client_optional".to_string(),
+            "environment:dedicated_server_only".to_string(),
+            "environment:client_or_server".to_string(),
+            "environment:client_or_server_prefers_both".to_string(),
+            "environment:unknown".to_string(),
             "server_side:required".to_string(),
             "server_side:optional".to_string(),
         ]);
@@ -243,12 +251,20 @@ pub async fn search(
         SortMode::Newest => "newest",
         SortMode::Updated => "updated",
     };
-    let offset = (query.page - 1) * query.per_page;
+    let offset = query.page.saturating_sub(1).saturating_mul(query.per_page);
+    let offset_str = offset.to_string();
+    let per_page_str = query.per_page.to_string();
     let text = query.query.clone().unwrap_or_default();
 
-    let key = format!(
-        "modpacks::modrinth::search::{index}::{offset}::{}::{facets}::{text}",
-        query.per_page
+    let key = canonical_cache_key(
+        "modpacks::modrinth::search",
+        &[
+            ("index", index),
+            ("offset", &offset_str),
+            ("limit", &per_page_str),
+            ("facets", &facets),
+            ("query", &text),
+        ],
     );
     let per_page = query.per_page;
 
@@ -287,7 +303,7 @@ pub async fn search(
                         name: hit.title,
                         summary: hit.description,
                         author: hit.author,
-                        icon_url: non_empty(hit.icon_url),
+                        icon_url: safe_http_url(hit.icon_url),
                         downloads: hit.downloads,
                         follows: hit.follows,
                         game_versions: sort_game_versions(hit.versions),
@@ -348,9 +364,10 @@ pub async fn filters(state: &State) -> Result<Filters, anyhow::Error> {
 
 pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::Error> {
     let id = id.to_string();
+    let cache_key = canonical_cache_key("modpacks::modrinth::project", &[("id", &id)]);
     state
         .cache
-        .cached(&format!("modpacks::modrinth::project::{id}"), CACHE_TTL, || async move {
+        .cached(&cache_key, CACHE_TTL, || async move {
             let project: Project = fetch_json(
                 CLIENT.get(format!("{API}/v2/project/{}", urlencoding(&id))),
                 PLATFORM,
@@ -390,16 +407,18 @@ pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::
                 ("wiki", project.wiki_url),
                 ("discord", project.discord_url),
             ] {
-                if let Some(url) = non_empty(url) {
+                if let Some(url) = safe_http_url(url) {
                     links.push(ProjectLink {
                         kind: kind.to_string(),
                         url,
                     });
                 }
             }
-            links.extend(project.donation_urls.into_iter().map(|donation| ProjectLink {
-                kind: "donation".to_string(),
-                url: donation.url,
+            links.extend(project.donation_urls.into_iter().filter_map(|donation| {
+                Some(ProjectLink {
+                    kind: "donation".to_string(),
+                    url: safe_http_url(Some(donation.url))?,
+                })
             }));
 
             let slug = project.slug.unwrap_or_else(|| project.id.clone());
@@ -422,7 +441,7 @@ pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::
                 name: project.title,
                 summary: project.description,
                 authors,
-                icon_url: non_empty(project.icon_url),
+                icon_url: safe_http_url(project.icon_url),
                 downloads: project.downloads,
                 follows: project.followers,
                 game_versions: sort_game_versions(project.game_versions),
@@ -440,10 +459,12 @@ pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::
                 body_format: TextFormat::Markdown,
                 gallery: gallery
                     .into_iter()
-                    .map(|image| GalleryImage {
-                        url: image.url,
-                        title: non_empty(image.title),
-                        description: non_empty(image.description),
+                    .filter_map(|image| {
+                        Some(GalleryImage {
+                            url: safe_http_url(Some(image.url))?,
+                            title: non_empty(image.title),
+                            description: non_empty(image.description),
+                        })
                     })
                     .collect(),
                 links,
@@ -460,8 +481,14 @@ fn primary_file(files: &[VersionFile]) -> Option<&VersionFile> {
 }
 
 fn map_version(version: Version) -> ModpackVersion {
-    let (file_name, file_size) = primary_file(&version.files)
-        .map(|file| (file.filename.clone(), file.size))
+    let (file_name, file_size, downloadable) = primary_file(&version.files)
+        .map(|file| {
+            (
+                file.filename.clone(),
+                file.size,
+                is_https_url_on(&file.url, PACK_HOSTS),
+            )
+        })
         .unwrap_or_default();
 
     ModpackVersion {
@@ -481,7 +508,7 @@ fn map_version(version: Version) -> ModpackVersion {
         loaders: loaders_of(&version.loaders),
         published: version.date_published,
         downloads: version.downloads,
-        downloadable: !file_name.is_empty(),
+        downloadable,
         file_name,
         file_size,
     }
@@ -489,24 +516,21 @@ fn map_version(version: Version) -> ModpackVersion {
 
 pub async fn versions(state: &State, project_id: &str) -> Result<Vec<ModpackVersion>, anyhow::Error> {
     let project_id = project_id.to_string();
+    let cache_key = canonical_cache_key("modpacks::modrinth::versions", &[("project", &project_id)]);
     state
         .cache
-        .cached(
-            &format!("modpacks::modrinth::versions::{project_id}"),
-            CACHE_TTL,
-            || async move {
-                let versions: Vec<Version> = fetch_json(
-                    CLIENT.get(format!("{API}/v2/project/{}/version", urlencoding(&project_id))),
-                    PLATFORM,
-                )
-                .await?;
+        .cached(&cache_key, CACHE_TTL, || async move {
+            let versions: Vec<Version> = fetch_json(
+                CLIENT.get(format!("{API}/v2/project/{}/version", urlencoding(&project_id))),
+                PLATFORM,
+            )
+            .await?;
 
-                let mut versions: Vec<ModpackVersion> = versions.into_iter().map(map_version).collect();
-                versions.sort_by_key(|version| std::cmp::Reverse(version.published));
+            let mut versions: Vec<ModpackVersion> = versions.into_iter().map(map_version).collect();
+            versions.sort_by_key(|version| std::cmp::Reverse(version.published));
 
-                Ok::<_, anyhow::Error>(versions)
-            },
-        )
+            Ok::<_, anyhow::Error>(versions)
+        })
         .await
 }
 
@@ -531,22 +555,22 @@ pub async fn version(
     version_id: &str,
 ) -> Result<VersionDetails, anyhow::Error> {
     let (project_id, version_id) = (project_id.to_string(), version_id.to_string());
+    let cache_key = canonical_cache_key(
+        "modpacks::modrinth::version",
+        &[("project", &project_id), ("version", &version_id)],
+    );
     state
         .cache
-        .cached(
-            &format!("modpacks::modrinth::version::{project_id}::{version_id}"),
-            CACHE_TTL,
-            || async move {
-                let mut version = fetch_version(&project_id, &version_id).await?;
-                let changelog = version.changelog.take().unwrap_or_default();
+        .cached(&cache_key, CACHE_TTL, || async move {
+            let mut version = fetch_version(&project_id, &version_id).await?;
+            let changelog = version.changelog.take().unwrap_or_default();
 
-                Ok::<_, anyhow::Error>(VersionDetails {
-                    version: map_version(version),
-                    changelog,
-                    changelog_format: TextFormat::Markdown,
-                })
-            },
-        )
+            Ok::<_, anyhow::Error>(VersionDetails {
+                version: map_version(version),
+                changelog,
+                changelog_format: TextFormat::Markdown,
+            })
+        })
         .await
 }
 
@@ -601,5 +625,34 @@ mod tests {
     fn category_labels_are_title_cased() {
         assert_eq!(category_label("tech"), "Tech");
         assert_eq!(category_label("kitchen-sink"), "Kitchen Sink");
+    }
+
+    #[test]
+    fn map_version_validates_cdn_url_for_downloadable() {
+        let mk = |url: &str| {
+            map_version(Version {
+                id: "v1".into(),
+                project_id: "p1".into(),
+                name: "1.0".into(),
+                version_number: "1.0".into(),
+                changelog: None,
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                version_type: "release".into(),
+                date_published: chrono::Utc::now(),
+                downloads: 1,
+                files: vec![VersionFile {
+                    url: url.into(),
+                    filename: "pack.mrpack".into(),
+                    primary: true,
+                    size: 100,
+                    hashes: FileHashes::default(),
+                }],
+            })
+        };
+        assert!(mk("https://cdn.modrinth.com/data/a/versions/b/pack.mrpack").downloadable);
+        assert!(!mk("https://evil.example/pack.mrpack").downloadable);
+        assert!(!mk("https://cdn.modrinth.com:8443/data/a/versions/b/pack.mrpack").downloadable);
+        assert!(!mk("https://user@cdn.modrinth.com/data/a/versions/b/pack.mrpack").downloadable);
     }
 }

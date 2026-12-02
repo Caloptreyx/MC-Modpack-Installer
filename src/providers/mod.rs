@@ -23,6 +23,7 @@ pub static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
             env!("CARGO_PKG_VERSION"),
             " (Calagopus extension dev.caloptreyx.modpacks)"
         ))
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
@@ -54,10 +55,12 @@ pub async fn fetch_json<T: DeserializeOwned>(
         ));
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(user_error(
-            format!("{platform} rejected the request (HTTP {status}), check the configured API key"),
-            StatusCode::BAD_GATEWAY,
-        ));
+        let message = if platform == "CurseForge" {
+            format!("{platform} rejected the request (HTTP {status}), check the configured API key")
+        } else {
+            format!("{platform} rejected the request (HTTP {status})")
+        };
+        return Err(user_error(message, StatusCode::BAD_GATEWAY));
     }
     if !status.is_success() {
         return Err(user_error(
@@ -409,11 +412,36 @@ pub fn sorted_loaders<I: IntoIterator<Item = Loader>>(loaders: I) -> Vec<Loader>
     loaders
 }
 
-/// Validates that `url` is an https URL on one of `hosts`.
+/// Validates that `url` is a standard HTTPS URL (no userinfo, no custom port) on one of `hosts`.
 pub fn is_https_url_on(url: &str, hosts: &[&str]) -> bool {
-    url::Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "https" && url.host_str().is_some_and(|host| hosts.contains(&host))
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed
+                .host_str()
+                .is_some_and(|host| hosts.iter().any(|allowed| host.eq_ignore_ascii_case(allowed)))
     })
+}
+
+/// Keeps only non-empty `http://` or `https://` URLs (stripping `javascript:`, `data:`, etc.).
+pub fn safe_http_url(value: Option<String>) -> Option<String> {
+    let raw = non_empty(value)?;
+    let trimmed = raw.trim();
+    url::Url::parse(trimmed)
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some())
+        .map(|_| trimmed.to_string())
+}
+
+/// Builds a collision-resistant cache key by form-urlencoding each `(name, value)` pair.
+pub fn canonical_cache_key(prefix: &str, pairs: &[(&str, &str)]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in pairs {
+        serializer.append_pair(name, value);
+    }
+    format!("{prefix}::{}", serializer.finish())
 }
 
 pub fn non_empty(value: Option<String>) -> Option<String> {
@@ -434,10 +462,40 @@ mod tests {
     }
 
     #[test]
-    fn pack_urls_require_exact_https_hosts() {
+    fn pack_urls_require_exact_https_hosts_without_port_or_userinfo() {
         let hosts = ["cdn.modrinth.com"];
         assert!(is_https_url_on("https://cdn.modrinth.com/data/a/b.mrpack", &hosts));
+        assert!(is_https_url_on("https://cdn.modrinth.com:443/data/a/b.mrpack", &hosts));
         assert!(!is_https_url_on("http://cdn.modrinth.com/data/a/b.mrpack", &hosts));
         assert!(!is_https_url_on("https://cdn.modrinth.com.evil.test/b.mrpack", &hosts));
+        assert!(!is_https_url_on("https://cdn.modrinth.com:8443/data/a/b.mrpack", &hosts));
+        assert!(!is_https_url_on("https://user@cdn.modrinth.com/data/a/b.mrpack", &hosts));
+        assert!(!is_https_url_on("https://user:pass@cdn.modrinth.com/data/a/b.mrpack", &hosts));
+    }
+
+    #[test]
+    fn external_urls_only_allow_http_and_https() {
+        assert_eq!(
+            safe_http_url(Some(" https://modrinth.com/pack ".into())).as_deref(),
+            Some("https://modrinth.com/pack")
+        );
+        assert_eq!(
+            safe_http_url(Some("http://example.com/wiki".into())).as_deref(),
+            Some("http://example.com/wiki")
+        );
+        assert_eq!(safe_http_url(Some("javascript:alert(1)".into())), None);
+        assert_eq!(safe_http_url(Some("data:text/html,hi".into())), None);
+        assert_eq!(safe_http_url(Some("   ".into())), None);
+    }
+
+    #[test]
+    fn canonical_cache_keys_prevent_delimiter_collisions() {
+        let a = canonical_cache_key("modpacks::search", &[("q", "foo&bar=baz"), ("page", "1")]);
+        let b = canonical_cache_key("modpacks::search", &[("q", "foo"), ("bar", "baz"), ("page", "1")]);
+        assert_ne!(a, b);
+
+        let c = canonical_cache_key("modpacks::ver", &[("project", "a::b"), ("version", "c")]);
+        let d = canonical_cache_key("modpacks::ver", &[("project", "a"), ("version", "b::c")]);
+        assert_ne!(c, d);
     }
 }

@@ -75,7 +75,10 @@ mod get {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::{Pagination, user::GetPermissionManager},
+        models::{
+            Pagination,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::{IntoParams, ToSchema};
@@ -87,7 +90,7 @@ mod get {
     #[derive(ToSchema, IntoParams, Validate, Deserialize)]
     #[into_params(parameter_in = Query)]
     pub struct Params {
-        #[garde(range(min = 1))]
+        #[garde(range(min = 1, max = 10_000))]
         #[serde(default = "Pagination::default_page")]
         page: i64,
         #[garde(range(min = 1, max = 100))]
@@ -118,6 +121,7 @@ mod get {
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -138,17 +142,23 @@ mod get {
     ))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
         Path((_server, provider, project)): Path<(String, String, String)>,
         Query(params): Query<Params>,
     ) -> ApiResponseResult {
+        permissions.has_server_permission("modpacks.read")?;
+
+        state
+            .cache
+            .ratelimit("modpacks/versions", 60, 60, user.uuid.to_string())
+            .await?;
+
         if let Err(errors) = shared::utils::validate_data(&params) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-
-        permissions.has_server_permission("modpacks.read")?;
 
         let (client, project) = super::super::super::resolve(&state, &provider, &project).await?;
         let versions = client.versions(&state, &project).await?;
@@ -168,9 +178,11 @@ mod get {
         let (matching, loaders, game_versions) = super::filter_versions(&versions, &filter);
 
         let total = matching.len() as i64;
+        let skip = usize::try_from(params.page.saturating_sub(1).saturating_mul(params.per_page))
+            .unwrap_or(usize::MAX);
         let data = matching
             .into_iter()
-            .skip(((params.page - 1) * params.per_page) as usize)
+            .skip(skip)
             .take(params.per_page as usize)
             .cloned()
             .collect();
@@ -251,5 +263,16 @@ mod tests {
 
         assert_eq!(matching.len(), 1);
         assert_eq!(game_versions, ["1.21.4"]);
+    }
+
+    #[test]
+    fn versions_page_is_bounded() {
+        use garde::Validate;
+
+        let ok: get::Params = serde_json::from_str(r#"{"page":10000,"per_page":10}"#).unwrap();
+        assert!(ok.validate().is_ok());
+
+        let too_high: get::Params = serde_json::from_str(r#"{"page":10001,"per_page":10}"#).unwrap();
+        assert!(too_high.validate().is_err());
     }
 }

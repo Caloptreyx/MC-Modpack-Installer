@@ -2,12 +2,13 @@
 //! from its files (through Wings) and its egg.
 
 use crate::providers::{Loader, Provider, compare_game_versions, is_release_version};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
     State,
     models::{server::Server, server_variable::ServerVariable},
 };
-use std::sync::LazyLock;
+use std::{cmp::Ordering, sync::LazyLock};
 use tokio::io::AsyncReadExt;
 use utoipa::ToSchema;
 use wings_api::client::WingsClient;
@@ -16,6 +17,8 @@ use wings_api::client::WingsClient;
 pub const MARKER_FILE: &str = ".modpack-installer.json";
 const MAX_MARKER_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_LOG_SIZE: u64 = 256 * 1024;
+const LIST_PAGE_SIZE: u64 = 250;
+const LIST_MAX_PAGES: u64 = 4;
 
 #[derive(ToSchema, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -28,7 +31,7 @@ pub enum DetectionSource {
     Egg,
 }
 
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[derive(ToSchema, Serialize, Default, Debug, PartialEq, Eq)]
 pub struct Detection {
     pub loader: Option<Loader>,
     pub minecraft_version: Option<String>,
@@ -48,7 +51,7 @@ pub struct InstalledModpack {
     pub minecraft_version: Option<String>,
     pub loader: Option<Loader>,
     pub loader_version: Option<String>,
-    pub installed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub installed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub removed_client_mods: Vec<String>,
     #[serde(default)]
@@ -63,13 +66,39 @@ struct VersionChooserMarker {
     version: Option<String>,
 }
 
-async fn read_file(client: &WingsClient, server: uuid::Uuid, path: &str, limit: u64) -> Option<Vec<u8>> {
+#[derive(Clone, Debug)]
+struct FileEntry {
+    name: String,
+    directory: bool,
+    modified: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetectionCandidate {
+    loader: Loader,
+    minecraft_version: Option<String>,
+    source: DetectionSource,
+    modified: DateTime<Utc>,
+}
+
+async fn read_file(
+    client: &WingsClient,
+    server: &mut Server,
+    path: &str,
+    limit: u64,
+    enforce_remote_max_size: bool,
+) -> Option<Vec<u8>> {
+    if server.is_ignored(path, false) {
+        return None;
+    }
+
     let reader = client
         .get_servers_server_files_contents(
-            server,
+            server.uuid,
             &wings_api::servers_server_files_contents::get::Query {
                 file: Some(path.into()),
-                max_size: Some(limit),
+                max_size: enforce_remote_max_size.then_some(limit),
+                ignored: server.subuser_ignored_files.clone(),
                 ..Default::default()
             },
         )
@@ -81,41 +110,93 @@ async fn read_file(client: &WingsClient, server: uuid::Uuid, path: &str, limit: 
     Some(content)
 }
 
-async fn list_directory(client: &WingsClient, server: uuid::Uuid, directory: &str) -> Vec<(String, bool)> {
-    client
-        .get_servers_server_files_list_directory(
-            server,
-            &wings_api::servers_server_files_list_directory::get::Query {
-                directory: Some(directory.into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|entry| (entry.name.to_string(), entry.directory))
-                .collect()
-        })
-        .unwrap_or_default()
+async fn list_directory(client: &WingsClient, server: &mut Server, directory: &str) -> Vec<FileEntry> {
+    if server.is_ignored_subtree(directory) {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    for page in 1..=LIST_MAX_PAGES {
+        let Ok(response) = client
+            .get_servers_server_files_list(
+                server.uuid,
+                &wings_api::servers_server_files_list::get::Query {
+                    directory: Some(directory.into()),
+                    ignored: server.subuser_ignored_files.clone(),
+                    per_page: Some(LIST_PAGE_SIZE),
+                    page: Some(page),
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            break;
+        };
+
+        let received = response.entries.len() as u64;
+        entries.extend(response.entries.into_iter().map(|entry| FileEntry {
+            name: entry.name.to_string(),
+            directory: entry.directory,
+            modified: entry.modified.with_timezone(&Utc),
+        }));
+
+        if received < LIST_PAGE_SIZE || entries.len() as u64 >= response.total {
+            break;
+        }
+    }
+
+    entries
 }
 
-fn newest_directory(entries: &[(String, bool)]) -> Option<&str> {
+/// Picks the most recently modified directory entry, breaking ties by newest Minecraft/loader version.
+fn newest_directory(entries: &[FileEntry]) -> Option<&FileEntry> {
     entries
         .iter()
-        .filter(|(_, directory)| *directory)
-        .map(|(name, _)| name.as_str())
-        .max_by(|a, b| compare_game_versions(a, b))
+        .filter(|entry| entry.directory)
+        .max_by(|a, b| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| compare_game_versions(&a.name, &b.name))
+        })
 }
 
-/// Maps a NeoForge version to its Minecraft release: `21.1.77` -> `1.21.1`,
-/// `20.4.237` -> `1.20.4`, `21.0.x` -> `1.21`, `26.1.0.5` -> `26.1`.
+/// Selects the detection candidate with the newest modification timestamp.
+/// Ties prefer the `.modpack-installer.json` marker written at the end of a modpack install.
+fn select_latest_candidate(candidates: Vec<DetectionCandidate>) -> Option<DetectionCandidate> {
+    candidates.into_iter().max_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| {
+                let a_marker = a.source == DetectionSource::Modpack;
+                let b_marker = b.source == DetectionSource::Modpack;
+                a_marker.cmp(&b_marker)
+            })
+            .then_with(|| match (&a.minecraft_version, &b.minecraft_version) {
+                (Some(av), Some(bv)) => compare_game_versions(av, bv),
+                (Some(_), None) => Ordering::Greater,
+                (None, Some(_)) => Ordering::Less,
+                (None, None) => Ordering::Equal,
+            })
+    })
+}
+
+/// Maps a NeoForge version to its Minecraft release:
+/// - `21.1.77` -> `1.21.1`, `20.4.237` -> `1.20.4`, `21.0.167` -> `1.21`
+/// - `26.1.0.12-beta` -> `26.1`, `26.1.2.5` -> `26.1.2`, `26.0.0.1` -> `26.0`, `26.0.1.4` -> `26.0.1`
 pub fn neoforge_minecraft_version(version: &str) -> Option<String> {
     let mut parts = version.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next()?.parse().ok()?;
     if major >= 25 {
-        return Some(if minor == 0 { format!("{major}") } else { format!("{major}.{minor}") });
+        let third = parts.next();
+        let fourth = parts.next();
+        if let (Some(patch_str), Some(_build)) = (third, fourth)
+            && let Ok(patch) = patch_str.parse::<u32>()
+            && patch > 0
+        {
+            return Some(format!("{major}.{minor}.{patch}"));
+        }
+        return Some(format!("{major}.{minor}"));
     }
     Some(if minor == 0 {
         format!("1.{major}")
@@ -124,42 +205,119 @@ pub fn neoforge_minecraft_version(version: &str) -> Option<String> {
     })
 }
 
-/// Detects the loader from mod loader files, returning the Minecraft version when the files encode it.
-async fn detect_from_files(client: &WingsClient, server: uuid::Uuid) -> Option<(Loader, Option<String>)> {
-    let root = list_directory(client, server, "/").await;
-    let has = |name: &str| root.iter().any(|(entry, _)| entry == name);
+/// Parses a Forge shim jar filename (`forge-1.20.4-49.0.30-shim.jar` -> `1.20.4`).
+fn forge_shim_version(filename: &str) -> Option<String> {
+    let rest = filename.strip_prefix("forge-")?.strip_suffix("-shim.jar")?;
+    let mc = rest.split('-').next()?;
+    is_release_version(mc).then(|| mc.to_string())
+}
 
-    if has("libraries") {
+/// Collects loader detection candidates from server files with their modification timestamps.
+async fn collect_file_candidates(
+    client: &WingsClient,
+    server: &mut Server,
+    root: &[FileEntry],
+) -> Vec<DetectionCandidate> {
+    let mut candidates = Vec::new();
+    let find_entry = |name: &str| root.iter().find(|entry| entry.name == name);
+
+    if find_entry("libraries").is_some() {
         let neoforge = list_directory(client, server, "/libraries/net/neoforged/neoforge").await;
-        if let Some(version) = newest_directory(&neoforge) {
-            return Some((Loader::Neoforge, neoforge_minecraft_version(version)));
+        if let Some(entry) = newest_directory(&neoforge) {
+            candidates.push(DetectionCandidate {
+                loader: Loader::Neoforge,
+                minecraft_version: neoforge_minecraft_version(&entry.name),
+                source: DetectionSource::Files,
+                modified: entry.modified,
+            });
         }
         // NeoForge for 1.20.1 still uses the forge artifact under net/neoforged.
         let neoforged_forge = list_directory(client, server, "/libraries/net/neoforged/forge").await;
-        if let Some(version) = newest_directory(&neoforged_forge) {
-            return Some((Loader::Neoforge, version.split('-').next().map(str::to_string)));
+        if let Some(entry) = newest_directory(&neoforged_forge) {
+            candidates.push(DetectionCandidate {
+                loader: Loader::Neoforge,
+                minecraft_version: entry
+                    .name
+                    .split('-')
+                    .next()
+                    .filter(|version| is_release_version(version))
+                    .map(str::to_string),
+                source: DetectionSource::Files,
+                modified: entry.modified,
+            });
         }
         let forge = list_directory(client, server, "/libraries/net/minecraftforge/forge").await;
-        if let Some(version) = newest_directory(&forge) {
-            return Some((Loader::Forge, version.split('-').next().map(str::to_string)));
+        if let Some(entry) = newest_directory(&forge) {
+            candidates.push(DetectionCandidate {
+                loader: Loader::Forge,
+                minecraft_version: entry
+                    .name
+                    .split('-')
+                    .next()
+                    .filter(|version| is_release_version(version))
+                    .map(str::to_string),
+                source: DetectionSource::Files,
+                modified: entry.modified,
+            });
         }
     }
-    if has(".fabric") || has("fabric-server-launch.jar") || has("fabric-server-launcher.properties") {
-        return Some((Loader::Fabric, None));
-    }
-    if has(".quilt") || has("quilt-server-launch.jar") {
-        return Some((Loader::Quilt, None));
+
+    if let Some((entry, version)) = root
+        .iter()
+        .filter(|entry| !entry.directory)
+        .filter_map(|entry| forge_shim_version(&entry.name).map(|version| (entry, version)))
+        .max_by(|(a, av), (b, bv)| a.modified.cmp(&b.modified).then_with(|| compare_game_versions(av, bv)))
+    {
+        candidates.push(DetectionCandidate {
+            loader: Loader::Forge,
+            minecraft_version: Some(version),
+            source: DetectionSource::Files,
+            modified: entry.modified,
+        });
     }
 
-    if has(".mcvc-type.json")
-        && let Some(content) = read_file(client, server, ".mcvc-type.json", MAX_MARKER_SIZE).await
+    if let Some(modified) = [".fabric", "fabric-server-launch.jar", "fabric-server-launcher.properties"]
+        .into_iter()
+        .filter_map(find_entry)
+        .map(|entry| entry.modified)
+        .max()
+    {
+        candidates.push(DetectionCandidate {
+            loader: Loader::Fabric,
+            minecraft_version: None,
+            source: DetectionSource::Files,
+            modified,
+        });
+    }
+
+    if let Some(modified) = [".quilt", "quilt-server-launch.jar", "quilt-server-launcher.properties"]
+        .into_iter()
+        .filter_map(find_entry)
+        .map(|entry| entry.modified)
+        .max()
+    {
+        candidates.push(DetectionCandidate {
+            loader: Loader::Quilt,
+            minecraft_version: None,
+            source: DetectionSource::Files,
+            modified,
+        });
+    }
+
+    if let Some(entry) = find_entry(".mcvc-type.json")
+        && let Some(content) = read_file(client, server, ".mcvc-type.json", MAX_MARKER_SIZE, true).await
         && let Ok(marker) = serde_json::from_slice::<VersionChooserMarker>(&content)
         && let Some(loader) = marker.kind.as_deref().and_then(Loader::parse)
     {
-        return Some((loader, marker.version.filter(|version| is_release_version(version))));
+        candidates.push(DetectionCandidate {
+            loader,
+            minecraft_version: marker.version.filter(|version| is_release_version(version)),
+            source: DetectionSource::Files,
+            modified: entry.modified,
+        });
     }
 
-    None
+    candidates
 }
 
 /// First Minecraft release named by a startup log line (vanilla/Forge/NeoForge, Fabric/Quilt, Paper-family).
@@ -175,8 +333,11 @@ fn log_minecraft_version(content: &str) -> Option<String> {
         .find(|version| is_release_version(version))
 }
 
-async fn version_from_log(client: &WingsClient, server: uuid::Uuid) -> Option<String> {
-    let content = read_file(client, server, "logs/latest.log", MAX_LOG_SIZE).await?;
+async fn version_from_log(client: &WingsClient, server: &mut Server) -> Option<String> {
+    // Do not enforce Wings's remote max_size check: logs/latest.log regularly exceeds 256 KiB,
+    // and the Minecraft version banner appears near the start of the file. We stream only the
+    // bounded head window locally via `AsyncReadExt::take(MAX_LOG_SIZE)`.
+    let content = read_file(client, server, "logs/latest.log", MAX_LOG_SIZE, false).await?;
     log_minecraft_version(&String::from_utf8_lossy(&content))
 }
 
@@ -223,8 +384,40 @@ async fn detect_from_egg(state: &State, server: &Server) -> (Option<Loader>, Opt
     (loader, minecraft_version)
 }
 
+/// Fills missing loader / Minecraft version fields from startup logs and egg hints,
+/// preserving accurate source attribution (`Files` for log-derived versions, `Egg` for egg hints).
+fn merge_fallback_detection(
+    detection: &mut Detection,
+    log_version: Option<String>,
+    egg_loader: Option<Loader>,
+    egg_version: Option<String>,
+) {
+    if detection.loader.is_none()
+        && let Some(loader) = egg_loader
+    {
+        detection.loader = Some(loader);
+        if detection.source.is_none() {
+            detection.source = Some(DetectionSource::Egg);
+        }
+    }
+
+    if detection.minecraft_version.is_none() {
+        if let Some(version) = log_version {
+            detection.minecraft_version = Some(version);
+            if detection.source.is_none() {
+                detection.source = Some(DetectionSource::Files);
+            }
+        } else if let Some(version) = egg_version {
+            detection.minecraft_version = Some(version);
+            if detection.source.is_none() {
+                detection.source = Some(DetectionSource::Egg);
+            }
+        }
+    }
+}
+
 /// Detects the server's setup. Failures to reach Wings only reduce what can be detected.
-pub async fn detect(state: &State, server: &Server) -> (Detection, Option<InstalledModpack>) {
+pub async fn detect(state: &State, server: &mut Server) -> (Detection, Option<InstalledModpack>) {
     let client = match server.node.fetch_cached(&state.database).await {
         Ok(node) => node.api_client(&state.database).await.ok(),
         Err(_) => None,
@@ -234,43 +427,51 @@ pub async fn detect(state: &State, server: &Server) -> (Detection, Option<Instal
     let mut detection = Detection::default();
 
     if let Some(client) = &client {
-        installed = read_file(client, server.uuid, MARKER_FILE, MAX_MARKER_SIZE)
-            .await
-            .and_then(|content| serde_json::from_slice::<InstalledModpack>(&content).ok());
+        let root = list_directory(client, server, "/").await;
+        let marker_entry = root.iter().find(|entry| entry.name == MARKER_FILE);
 
+        if marker_entry.is_some() {
+            installed = read_file(client, server, MARKER_FILE, MAX_MARKER_SIZE, true)
+                .await
+                .and_then(|content| serde_json::from_slice::<InstalledModpack>(&content).ok());
+        }
+
+        let mut candidates = collect_file_candidates(client, server, &root).await;
         if let Some(modpack) = &installed
-            && modpack.loader.is_some()
+            && let Some(loader) = modpack.loader
         {
-            detection = Detection {
-                loader: modpack.loader,
+            let modified = marker_entry
+                .map(|entry| entry.modified)
+                .or(modpack.installed_at)
+                .unwrap_or_else(|| DateTime::from_timestamp(0, 0).expect("unix epoch"));
+            candidates.push(DetectionCandidate {
+                loader,
                 minecraft_version: modpack.minecraft_version.clone(),
-                source: Some(DetectionSource::Modpack),
-            };
-        } else if let Some((loader, version)) = detect_from_files(client, server.uuid).await {
+                source: DetectionSource::Modpack,
+                modified,
+            });
+        }
+
+        if let Some(winner) = select_latest_candidate(candidates) {
             detection = Detection {
-                loader: Some(loader),
-                minecraft_version: version,
-                source: Some(DetectionSource::Files),
+                loader: Some(winner.loader),
+                minecraft_version: winner.minecraft_version,
+                source: Some(winner.source),
             };
         }
     }
 
     if detection.loader.is_none() || detection.minecraft_version.is_none() {
         let (egg_loader, egg_version) = detect_from_egg(state, server).await;
-        if detection.loader.is_none() && egg_loader.is_some() {
-            detection.loader = egg_loader;
-            detection.source = Some(DetectionSource::Egg);
-        }
-        if detection.minecraft_version.is_none() {
-            detection.minecraft_version = match &client {
-                Some(client) => version_from_log(client, server.uuid).await,
+        let log_version = if detection.minecraft_version.is_none() {
+            match &client {
+                Some(client) => version_from_log(client, server).await,
                 None => None,
             }
-            .or(egg_version);
-        }
-        if detection.source.is_none() && detection.minecraft_version.is_some() {
-            detection.source = Some(DetectionSource::Egg);
-        }
+        } else {
+            None
+        };
+        merge_fallback_detection(&mut detection, log_version, egg_loader, egg_version);
     }
 
     (detection, installed)
@@ -280,13 +481,77 @@ pub async fn detect(state: &State, server: &Server) -> (Detection, Option<Instal
 mod tests {
     use super::*;
 
+    fn ts(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
     #[test]
     fn neoforge_versions_map_to_minecraft_releases() {
         assert_eq!(neoforge_minecraft_version("21.1.77").as_deref(), Some("1.21.1"));
         assert_eq!(neoforge_minecraft_version("20.4.237").as_deref(), Some("1.20.4"));
         assert_eq!(neoforge_minecraft_version("21.0.167").as_deref(), Some("1.21"));
         assert_eq!(neoforge_minecraft_version("26.1.0.12-beta").as_deref(), Some("26.1"));
+        assert_eq!(neoforge_minecraft_version("26.1.2.5").as_deref(), Some("26.1.2"));
+        assert_eq!(neoforge_minecraft_version("26.1.2.10-beta").as_deref(), Some("26.1.2"));
+        assert_eq!(neoforge_minecraft_version("26.0.0.1").as_deref(), Some("26.0"));
+        assert_eq!(neoforge_minecraft_version("26.0.1.4").as_deref(), Some("26.0.1"));
+        assert_eq!(neoforge_minecraft_version("26.0.5").as_deref(), Some("26.0"));
         assert_eq!(neoforge_minecraft_version("snapshot"), None);
+    }
+
+    #[test]
+    fn mtime_precedence_supersedes_stale_marker_and_prefers_marker_on_tie() {
+        // Stale modpack marker (t=100) superseded by newer NeoForge files (t=200)
+        let winner = select_latest_candidate(vec![
+            DetectionCandidate {
+                loader: Loader::Fabric,
+                minecraft_version: Some("1.20.1".into()),
+                source: DetectionSource::Modpack,
+                modified: ts(100),
+            },
+            DetectionCandidate {
+                loader: Loader::Neoforge,
+                minecraft_version: Some("1.21.1".into()),
+                source: DetectionSource::Files,
+                modified: ts(200),
+            },
+        ])
+        .unwrap();
+        assert_eq!(winner.loader, Loader::Neoforge);
+        assert_eq!(winner.minecraft_version.as_deref(), Some("1.21.1"));
+        assert_eq!(winner.source, DetectionSource::Files);
+
+        // Same-timestamp install: marker wins tie over loader files
+        let tied = select_latest_candidate(vec![
+            DetectionCandidate {
+                loader: Loader::Fabric,
+                minecraft_version: None,
+                source: DetectionSource::Files,
+                modified: ts(300),
+            },
+            DetectionCandidate {
+                loader: Loader::Fabric,
+                minecraft_version: Some("1.21.4".into()),
+                source: DetectionSource::Modpack,
+                modified: ts(300),
+            },
+        ])
+        .unwrap();
+        assert_eq!(tied.source, DetectionSource::Modpack);
+        assert_eq!(tied.minecraft_version.as_deref(), Some("1.21.4"));
+    }
+
+    #[test]
+    fn fallback_source_attributes_log_versions_to_files_not_egg() {
+        let mut detection = Detection::default();
+        merge_fallback_detection(&mut detection, Some("1.21.1".into()), None, Some("1.20.1".into()));
+        assert_eq!(detection.minecraft_version.as_deref(), Some("1.21.1"));
+        assert_eq!(detection.source, Some(DetectionSource::Files));
+
+        let mut egg_only = Detection::default();
+        merge_fallback_detection(&mut egg_only, None, None, Some("1.20.1".into()));
+        assert_eq!(egg_only.minecraft_version.as_deref(), Some("1.20.1"));
+        assert_eq!(egg_only.source, Some(DetectionSource::Egg));
     }
 
     #[test]
@@ -298,6 +563,15 @@ mod tests {
         ] {
             assert_eq!(log_minecraft_version(line).as_deref(), Some(version), "{line}");
         }
+    }
+
+    #[test]
+    fn forge_shim_filenames_parse_minecraft_version() {
+        assert_eq!(
+            forge_shim_version("forge-1.20.4-49.0.30-shim.jar").as_deref(),
+            Some("1.20.4")
+        );
+        assert_eq!(forge_shim_version("server.jar"), None);
     }
 
     #[test]

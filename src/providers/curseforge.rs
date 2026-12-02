@@ -7,10 +7,12 @@
 use super::{
     CACHE_TTL, CLIENT, Category, Filters, GalleryImage, LONG_CACHE_TTL, Loader, ModpackDetails,
     ModpackSummary, ModpackVersion, PackFile, ProjectLink, Provider, ReleaseType, SearchQuery,
-    SortMode, TextFormat, VersionDetails, fetch_json, is_https_url_on, non_empty,
-    sort_game_versions, sorted_loaders, user_error,
+    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, is_https_url_on,
+    non_empty, safe_http_url, sort_game_versions, sorted_loaders, user_error,
 };
 use axum::http::StatusCode;
+use futures_util::{StreamExt, TryStreamExt};
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use shared::{State, models::Pagination};
 
@@ -23,7 +25,11 @@ const MAX_SEARCH_WINDOW: i64 = 10_000;
 /// Upper bound of files loaded for a single modpack.
 const MAX_FILES: i64 = 2_000;
 const FILES_PAGE_SIZE: i64 = 50;
-pub const PACK_HOSTS: &[&str] = &["edge.forgecdn.net", "mediafilez.forgecdn.net"];
+pub const PACK_HOSTS: &[&str] = &[
+    "edge.forgecdn.net",
+    "mediafilez.forgecdn.net",
+    "media.forgecdn.net",
+];
 
 type Timestamp = chrono::DateTime<chrono::Utc>;
 
@@ -151,11 +157,24 @@ struct MinecraftVersion {
     version_string: String,
 }
 
-fn request(key: &str, path: &str) -> reqwest::RequestBuilder {
-    CLIENT
+/// Validates that a CurseForge API key is a valid HTTP header value and marks it sensitive
+/// so reqwest/http never logs its contents in debug output.
+pub fn api_key_header(key: &str) -> Result<HeaderValue, anyhow::Error> {
+    let mut header = HeaderValue::from_str(key).map_err(|_| {
+        user_error(
+            "the CurseForge API key contains invalid header characters",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn request(key: &str, path: &str) -> Result<reqwest::RequestBuilder, anyhow::Error> {
+    Ok(CLIENT
         .get(format!("{API}{path}"))
-        .header("x-api-key", key)
-        .header("Accept", "application/json")
+        .header("x-api-key", api_key_header(key)?)
+        .header("Accept", "application/json"))
 }
 
 /// CurseForge mod ids are numeric; reject anything else before building URLs.
@@ -186,11 +205,11 @@ fn loader_type(loader: Loader) -> &'static str {
 }
 
 fn icon_of(logo: Option<Asset>) -> Option<String> {
-    logo.and_then(|logo| non_empty(logo.thumbnail_url).or(non_empty(logo.url)))
+    logo.and_then(|logo| safe_http_url(logo.thumbnail_url).or_else(|| safe_http_url(logo.url)))
 }
 
 fn project_url(project: &Mod) -> String {
-    non_empty(project.links.website_url.clone())
+    safe_http_url(project.links.website_url.clone())
         .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/modpacks/{}", project.slug))
 }
 
@@ -240,8 +259,8 @@ pub async fn search(
     key: &str,
     query: &SearchQuery,
 ) -> Result<Pagination<ModpackSummary>, anyhow::Error> {
-    let index = (query.page - 1) * query.per_page;
-    if index + query.per_page > MAX_SEARCH_WINDOW {
+    let index = query.page.saturating_sub(1).saturating_mul(query.per_page);
+    if index.saturating_add(query.per_page) > MAX_SEARCH_WINDOW {
         return Ok(Pagination {
             total: MAX_SEARCH_WINDOW,
             per_page: query.per_page,
@@ -282,21 +301,18 @@ pub async fn search(
         params.push(("categoryId", parse_id(category)?.to_string()));
     }
 
-    let cache_key = format!(
-        "modpacks::curseforge::search::{}",
-        params
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("&")
-    );
+    let key_pairs: Vec<(&str, &str)> = params
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let cache_key = canonical_cache_key("modpacks::curseforge::search", &key_pairs);
     let key = key.to_string();
 
     let (total, data): (i64, Vec<ModpackSummary>) = state
         .cache
         .cached(&cache_key, CACHE_TTL, || async move {
             let response: PagedEnvelope<Mod> =
-                fetch_json(request(&key, "/v1/mods/search").query(&params), PLATFORM).await?;
+                fetch_json(request(&key, "/v1/mods/search")?.query(&params), PLATFORM).await?;
 
             Ok::<_, anyhow::Error>((
                 response.pagination.total_count.min(MAX_SEARCH_WINDOW),
@@ -318,16 +334,15 @@ pub async fn filters(state: &State, key: &str) -> Result<Filters, anyhow::Error>
     state
         .cache
         .cached("modpacks::curseforge::filters", LONG_CACHE_TTL, || async move {
+            let categories_req = request(&key, "/v1/categories")?.query(&[
+                ("gameId", MINECRAFT_GAME_ID),
+                ("classId", &MODPACKS_CLASS_ID.to_string()),
+            ]);
+            let versions_req = request(&key, "/v1/minecraft/version")?;
             let (categories, versions): (Envelope<Vec<CfCategory>>, Envelope<Vec<MinecraftVersion>>) =
                 tokio::try_join!(
-                    fetch_json(
-                        request(&key, "/v1/categories").query(&[
-                            ("gameId", MINECRAFT_GAME_ID),
-                            ("classId", &MODPACKS_CLASS_ID.to_string()),
-                        ]),
-                        PLATFORM,
-                    ),
-                    fetch_json(request(&key, "/v1/minecraft/version"), PLATFORM),
+                    fetch_json(categories_req, PLATFORM),
+                    fetch_json(versions_req, PLATFORM),
                 )?;
 
             let mut categories: Vec<Category> = categories
@@ -353,7 +368,7 @@ pub async fn filters(state: &State, key: &str) -> Result<Filters, anyhow::Error>
 }
 
 async fn fetch_mod(key: &str, id: i64) -> Result<Mod, anyhow::Error> {
-    let project: Envelope<Mod> = fetch_json(request(key, &format!("/v1/mods/{id}")), PLATFORM).await?;
+    let project: Envelope<Mod> = fetch_json(request(key, &format!("/v1/mods/{id}"))?, PLATFORM).await?;
     if project.data.class_id != Some(MODPACKS_CLASS_ID) {
         return Err(user_error("this project is not a modpack", StatusCode::NOT_FOUND));
     }
@@ -362,14 +377,15 @@ async fn fetch_mod(key: &str, id: i64) -> Result<Mod, anyhow::Error> {
 
 pub async fn project(state: &State, key: &str, id: &str) -> Result<ModpackDetails, anyhow::Error> {
     let id = parse_id(id)?;
+    let id_str = id.to_string();
+    let cache_key = canonical_cache_key("modpacks::curseforge::project", &[("id", &id_str)]);
     let key = key.to_string();
     state
         .cache
-        .cached(&format!("modpacks::curseforge::project::{id}"), CACHE_TTL, || async move {
-            let (project, description): (Mod, Envelope<String>) = tokio::try_join!(
-                fetch_mod(&key, id),
-                fetch_json(request(&key, &format!("/v1/mods/{id}/description")), PLATFORM),
-            )?;
+        .cached(&cache_key, CACHE_TTL, || async move {
+            let desc_req = request(&key, &format!("/v1/mods/{id}/description"))?;
+            let (project, description): (Mod, Envelope<String>) =
+                tokio::try_join!(fetch_mod(&key, id), fetch_json(desc_req, PLATFORM),)?;
 
             let mut links = Vec::new();
             for (kind, url) in [
@@ -378,7 +394,7 @@ pub async fn project(state: &State, key: &str, id: &str) -> Result<ModpackDetail
                 ("issues", project.links.issues_url.clone()),
                 ("wiki", project.links.wiki_url.clone()),
             ] {
-                if let Some(url) = non_empty(url) {
+                if let Some(url) = safe_http_url(url) {
                     links.push(ProjectLink {
                         kind: kind.to_string(),
                         url,
@@ -393,7 +409,7 @@ pub async fn project(state: &State, key: &str, id: &str) -> Result<ModpackDetail
                 .iter()
                 .filter_map(|image| {
                     Some(GalleryImage {
-                        url: non_empty(image.url.clone())?,
+                        url: safe_http_url(image.url.clone())?,
                         title: non_empty(image.title.clone()),
                         description: non_empty(image.description.clone()),
                     })
@@ -470,26 +486,46 @@ fn map_file(file: File) -> ModpackVersion {
 
 pub async fn versions(state: &State, key: &str, project_id: &str) -> Result<Vec<ModpackVersion>, anyhow::Error> {
     let id = parse_id(project_id)?;
+    let id_str = id.to_string();
+    let cache_key = canonical_cache_key("modpacks::curseforge::versions", &[("project", &id_str)]);
     let key = key.to_string();
     state
         .cache
-        .cached(&format!("modpacks::curseforge::versions::{id}"), CACHE_TTL, || async move {
-            let mut files = Vec::new();
-            let mut index = 0;
-            loop {
-                let page: PagedEnvelope<File> = fetch_json(
-                    request(&key, &format!("/v1/mods/{id}/files")).query(&[
-                        ("index", index.to_string()),
-                        ("pageSize", FILES_PAGE_SIZE.to_string()),
-                    ]),
-                    PLATFORM,
-                )
-                .await?;
-                let received = page.data.len() as i64;
-                files.extend(page.data);
-                index += FILES_PAGE_SIZE;
-                if received < FILES_PAGE_SIZE || index >= page.pagination.total_count || index >= MAX_FILES {
-                    break;
+        .cached(&cache_key, CACHE_TTL, || async move {
+            let first: PagedEnvelope<File> = fetch_json(
+                request(&key, &format!("/v1/mods/{id}/files"))?.query(&[
+                    ("index", "0".to_string()),
+                    ("pageSize", FILES_PAGE_SIZE.to_string()),
+                ]),
+                PLATFORM,
+            )
+            .await?;
+
+            let received = first.data.len() as i64;
+            let total = first.pagination.total_count.min(MAX_FILES);
+            let mut files = first.data;
+
+            if received >= FILES_PAGE_SIZE && FILES_PAGE_SIZE < total {
+                let offsets: Vec<i64> = (FILES_PAGE_SIZE..total)
+                    .step_by(FILES_PAGE_SIZE as usize)
+                    .collect();
+                let pages: Vec<PagedEnvelope<File>> = futures_util::stream::iter(offsets)
+                    .map(|index| {
+                        let key = key.clone();
+                        async move {
+                            let req = request(&key, &format!("/v1/mods/{id}/files"))?.query(&[
+                                ("index", index.to_string()),
+                                ("pageSize", FILES_PAGE_SIZE.to_string()),
+                            ]);
+                            fetch_json::<PagedEnvelope<File>>(req, PLATFORM).await
+                        }
+                    })
+                    .buffered(3)
+                    .try_collect()
+                    .await?;
+
+                for page in pages {
+                    files.extend(page.data);
                 }
             }
 
@@ -507,7 +543,7 @@ pub async fn versions(state: &State, key: &str, project_id: &str) -> Result<Vec<
 
 async fn fetch_file(key: &str, project_id: i64, file_id: i64) -> Result<File, anyhow::Error> {
     let file: Envelope<File> = fetch_json(
-        request(key, &format!("/v1/mods/{project_id}/files/{file_id}")),
+        request(key, &format!("/v1/mods/{project_id}/files/{file_id}"))?,
         PLATFORM,
     )
     .await?;
@@ -527,28 +563,27 @@ pub async fn version(
     version_id: &str,
 ) -> Result<VersionDetails, anyhow::Error> {
     let (project_id, file_id) = (parse_id(project_id)?, parse_id(version_id)?);
+    let (project_str, file_str) = (project_id.to_string(), file_id.to_string());
+    let cache_key = canonical_cache_key(
+        "modpacks::curseforge::version",
+        &[("project", &project_str), ("file", &file_str)],
+    );
     let key = key.to_string();
     state
         .cache
-        .cached(
-            &format!("modpacks::curseforge::version::{project_id}::{file_id}"),
-            CACHE_TTL,
-            || async move {
-                let (file, changelog): (File, Envelope<String>) = tokio::try_join!(
-                    fetch_file(&key, project_id, file_id),
-                    fetch_json(
-                        request(&key, &format!("/v1/mods/{project_id}/files/{file_id}/changelog")),
-                        PLATFORM,
-                    ),
-                )?;
+        .cached(&cache_key, CACHE_TTL, || async move {
+            let changelog_req = request(&key, &format!("/v1/mods/{project_id}/files/{file_id}/changelog"))?;
+            let (file, changelog): (File, Envelope<String>) = tokio::try_join!(
+                fetch_file(&key, project_id, file_id),
+                fetch_json(changelog_req, PLATFORM),
+            )?;
 
-                Ok::<_, anyhow::Error>(VersionDetails {
-                    version: map_file(file),
-                    changelog: changelog.data,
-                    changelog_format: TextFormat::Html,
-                })
-            },
-        )
+            Ok::<_, anyhow::Error>(VersionDetails {
+                version: map_file(file),
+                changelog: changelog.data,
+                changelog_format: TextFormat::Html,
+            })
+        })
         .await
 }
 
@@ -583,7 +618,7 @@ pub async fn pack_file(key: &str, project_id: &str, version_id: &str) -> Result<
 pub async fn verify_key(key: &str) -> Result<(), anyhow::Error> {
     let response = CLIENT
         .get(format!("{API}/v1/games/{MINECRAFT_GAME_ID}"))
-        .header("x-api-key", key)
+        .header("x-api-key", api_key_header(key)?)
         .send()
         .await
         .map_err(|err| user_error(format!("CurseForge is unreachable: {err}"), StatusCode::BAD_GATEWAY))?;
@@ -617,7 +652,7 @@ mod tests {
             file_date: chrono::Utc::now(),
             file_length: 10,
             download_count: 3.0,
-            download_url: Some("https://edge.forgecdn.net/files/1/2/Pack-1.2.3.zip".into()),
+            download_url: Some("https://media.forgecdn.net/files/1/2/Pack-1.2.3.zip".into()),
             game_versions: ["1.20.1", "NeoForge", "Forge", "Client", "Server"].map(String::from).to_vec(),
             is_server_pack: None,
         });
@@ -626,6 +661,23 @@ mod tests {
         assert_eq!(version.name, "Pack-1.2.3");
         assert!(matches!(version.release_type, ReleaseType::Beta));
         assert!(version.downloadable);
+    }
+
+    #[test]
+    fn pack_hosts_include_media_forgecdn() {
+        assert!(PACK_HOSTS.contains(&"media.forgecdn.net"));
+        assert!(is_https_url_on("https://media.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+        assert!(is_https_url_on("https://edge.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+        assert!(is_https_url_on("https://mediafilez.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+    }
+
+    #[test]
+    fn api_key_header_validates_and_marks_sensitive() {
+        let valid = api_key_header("$2a$10$validKeyValue123").unwrap();
+        assert!(valid.is_sensitive());
+        assert!(api_key_header("bad\nheader").is_err());
+        assert!(api_key_header("bad\r\nheader").is_err());
+        assert!(api_key_header("bad\0key").is_err());
     }
 
     #[test]

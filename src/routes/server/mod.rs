@@ -14,7 +14,10 @@ mod get {
     use serde::Serialize;
     use shared::{
         ApiError, GetState,
-        models::{server::GetServer, user::GetPermissionManager},
+        models::{
+            server::GetServer,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
@@ -44,6 +47,7 @@ mod get {
     #[utoipa::path(get, path = "/", responses(
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -53,13 +57,19 @@ mod get {
     ))]
     pub async fn route(
         state: GetState,
+        user: GetUser,
         permissions: GetPermissionManager,
-        server: GetServer,
+        mut server: GetServer,
     ) -> ApiResponseResult {
         permissions.has_server_permission("modpacks.read")?;
 
+        state
+            .cache
+            .ratelimit("modpacks/overview", 60, 60, user.uuid.to_string())
+            .await?;
+
         let settings = crate::settings::load(&state).await?;
-        let (detected, installed) = crate::detect::detect(&state, &server).await;
+        let (detected, installed) = crate::detect::detect(&state, &mut server).await;
 
         let image_listed = server.egg.docker_images.values().any(|image| *image == server.image);
         let can_change_image = permissions.has_server_permission("startup.docker-image").is_ok()
