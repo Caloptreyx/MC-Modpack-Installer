@@ -5,29 +5,35 @@ Every input comes from `MPI_*` environment variables set by the extension backen
 the server's own environment (SERVER_JARFILE, ...) and the Wings install status /
 progress files are available as well.
 
-Flow: download + verify the pack archive, resolve and stage every file in a
-temporary directory (nothing on the server is touched until all downloads
-succeeded), then replace the previous mods and loader, apply overrides, install
-the mod loader, drop client-only mods and write `.modpack-installer.json`.
+Flow: validate inputs, download + verify the pack archive, resolve and stage every
+file and loader artifact in a temporary directory (nothing on the server is touched
+until all downloads and verifications succeeded), then wipe or replace the previous
+installation, apply overrides, install the mod loader, drop client-only mods and
+write `.modpack-installer.json` atomically.
 """
 
 import concurrent.futures
 import datetime
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -46,7 +52,9 @@ VERSION_NAME = os.environ.get("MPI_VERSION_NAME", "")
 ICON_URL = os.environ.get("MPI_ICON_URL", "")
 INSTALL_MODE = os.environ.get("MPI_INSTALL_MODE", "replace")
 ACCEPT_EULA = os.environ.get("MPI_ACCEPT_EULA", "0") == "1"
-CF_API_KEY = os.environ.get("MPI_CF_API_KEY", "")
+# Remove the CurseForge key from the process environment immediately so child
+# processes (such as Java loader installers) can never inherit it.
+CF_API_KEY = os.environ.pop("MPI_CF_API_KEY", "").strip()
 EXCLUDE_PATTERNS = [
     line.strip().lower()
     for line in os.environ.get("MPI_EXCLUDE", "").splitlines()
@@ -62,13 +70,61 @@ CURSEFORGE_API = "https://api.curseforge.com"
 MODRINTH_API = "https://api.modrinth.com/v2"
 MCJARS_API = "https://versions.mcjars.app/api/v2"
 
+# Zip-bomb and memory caps.
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_MOD_METADATA_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024
+MAX_EXTRACT_FILES = 20_000
+INSTALLER_TIMEOUT_SECONDS = 600
+
 # Download hosts allowed inside a .mrpack (Modrinth modpack format specification).
 MRPACK_HOSTS = ("cdn.modrinth.com", "github.com", "raw.githubusercontent.com", "gitlab.com")
+MRPACK_DOWNLOAD_HOSTS = MRPACK_HOSTS + (
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+)
 CURSEFORGE_HOSTS = ("edge.forgecdn.net", "mediafilez.forgecdn.net", "media.forgecdn.net")
+LOADER_HOSTS = (
+    "versions.mcjars.app",
+    "s3.mcjars.app",
+    "mcjars.app",
+    "meta.fabricmc.net",
+    "maven.fabricmc.net",
+    "meta.quiltmc.org",
+    "maven.quiltmc.org",
+    "maven.minecraftforge.net",
+    "files.minecraftforge.net",
+    "maven.neoforged.net",
+    "piston-meta.mojang.com",
+    "piston-data.mojang.com",
+    "launchermeta.mojang.com",
+    "launcher.mojang.com",
+    "libraries.minecraft.net",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+ADOPTIUM_HOSTS = (
+    "api.adoptium.net",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+API_HOSTS = (
+    "api.curseforge.com",
+    "api.modrinth.com",
+    "versions.mcjars.app",
+    "meta.fabricmc.net",
+)
+ALLOWED_REDIRECT_HOSTS = tuple(
+    dict.fromkeys(MRPACK_DOWNLOAD_HOSTS + CURSEFORGE_HOSTS + LOADER_HOSTS + ADOPTIUM_HOSTS + API_HOSTS)
+)
 
-# Top-level paths that belong to the server operator. Overrides only create them
-# when they do not exist yet, so a pack can ship a starting world or
-# server.properties without ever overwriting the ones already in use.
+# Top-level paths that belong to the server operator. Overrides and staged files
+# only create them when they do not exist yet, so a pack can ship a starting world
+# or server.properties without ever overwriting the ones already in use.
 PROTECTED = {
     "server.properties",
     "eula.txt",
@@ -82,7 +138,7 @@ PROTECTED = {
     "world_the_end",
 }
 
-# Override entries that only matter to a game client.
+# Override and staged entries that only matter to a game client.
 CLIENT_OVERRIDES = {
     "resourcepacks",
     "shaderpacks",
@@ -96,6 +152,9 @@ CLIENT_OVERRIDES = {
     "servers.dat",
     "servers.dat_old",
 }
+
+# Archive metadata files skipped if overrides is normalized to the archive root ("/").
+PACK_META_FILES = {"manifest.json", "modlist.html", "modrinth.index.json"}
 
 # Pack-owned directories that are removed before an update when the previous
 # install came from a pack as well (stale scripts would otherwise keep running).
@@ -136,6 +195,7 @@ KNOWN_CLIENT_ONLY = {
 }
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+SENSITIVE_HEADERS = {"x-api-key", "authorization", "cookie"}
 
 # CurseForge class ids.
 CF_CLASS_MODS = 6
@@ -147,6 +207,10 @@ CF_CLASS_DATAPACKS = 6945
 
 class InstallError(Exception):
     pass
+
+
+class SecurityError(InstallError):
+    """Non-retryable security or validation failure."""
 
 
 def log(message):
@@ -173,18 +237,139 @@ def report_failure(reason):
         pass
 
 
+# ----------------------------------------------------------- URL / SSRF safety
+
+
 def host_of(url):
     return (urllib.parse.urlparse(url).hostname or "").lower()
 
 
 def host_allowed(url, hosts):
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
     host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and any(host == h or host.endswith("." + h) for h in hosts)
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+    ):
+        return False
+    return any(host == h or host.endswith("." + h) for h in hosts)
 
 
-def request(url, data=None, headers=None, method=None, timeout=120):
-    """Performs an HTTP request with retries on transient failures and returns the response body."""
+def is_blocked_ip(ip_str):
+    addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_url(url, allowed_hosts=None, resolve_dns=True):
+    """Validates an HTTPS URL against scheme, host allowlist and resolved IP blocklist."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError as err:
+        raise SecurityError(f"malformed URL: {url!r}") from err
+
+    if parsed.scheme != "https":
+        raise SecurityError(f"blocked non-HTTPS URL scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise SecurityError("URL has no hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise SecurityError(f"URL must not contain credentials: {host}")
+    if port not in (None, 443):
+        raise SecurityError(f"blocked non-standard HTTPS port {port} on {host}")
+    if allowed_hosts is not None and not host_allowed(url, allowed_hosts):
+        raise SecurityError(f"download host is not allowed: {host}")
+
+    # Check if host is an IP literal directly.
+    try:
+        if is_blocked_ip(host):
+            raise SecurityError(f"blocked non-global IP address: {host}")
+        return parsed
+    except ValueError:
+        pass
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except OSError as err:
+            raise urllib.error.URLError(err) from err
+        if not infos:
+            raise SecurityError(f"host did not resolve to any address: {host}")
+        for _, _, _, _, sockaddr in infos:
+            ip = sockaddr[0]
+            if is_blocked_ip(ip):
+                raise SecurityError(f"blocked non-global IP address {ip} for host {host}")
+    return parsed
+
+
+class RejectNonHTTPSHandler(urllib.request.BaseHandler):
+    handler_order = 100
+
+    def default_open(self, req):
+        scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
+        if scheme != "https":
+            raise SecurityError(f"blocked non-HTTPS URL scheme: {scheme!r}")
+        return None
+
+
+class SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, allowed_hosts):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def https_open(self, req):
+        validate_url(req.full_url, allowed_hosts=self.allowed_hosts)
+        return super().https_open(req)
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 10
+
+    def __init__(self, allowed_hosts):
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        validate_url(target, allowed_hosts=self.allowed_hosts)
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is not None and host_of(target) != host_of(req.full_url):
+            for header_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(header_dict.keys()):
+                    if key.lower() in SENSITIVE_HEADERS:
+                        del header_dict[key]
+        return new_req
+
+
+def build_safe_opener(allowed_hosts=ALLOWED_REDIRECT_HOSTS):
+    """Builds an OpenerDirector that only permits validated HTTPS requests and redirects."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(RejectNonHTTPSHandler())
+    opener.add_handler(SafeHTTPSHandler(allowed_hosts))
+    opener.add_handler(SafeRedirectHandler(allowed_hosts))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
+def request(url, data=None, headers=None, method=None, timeout=120, allowed_hosts=API_HOSTS):
+    """Performs a validated HTTPS request with retries on transient failures."""
     all_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     all_headers.update(headers or {})
     body = None
@@ -192,12 +377,27 @@ def request(url, data=None, headers=None, method=None, timeout=120):
         body = json.dumps(data).encode("utf-8")
         all_headers["Content-Type"] = "application/json"
 
+    validate_url(url, allowed_hosts=allowed_hosts, resolve_dns=False)
+    opener = build_safe_opener(allowed_hosts)
+
     last_error = None
     for attempt in range(1, 7):
         try:
             req = urllib.request.Request(url, data=body, headers=all_headers, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.read()
+            with opener.open(req, timeout=timeout) as response:
+                chunks_out = []
+                total = 0
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise SecurityError(f"response from {host_of(url)} exceeded size limit")
+                    chunks_out.append(chunk)
+                return b"".join(chunks_out)
+        except SecurityError:
+            raise
         except urllib.error.HTTPError as err:
             last_error = err
             if err.code not in RETRYABLE_STATUS:
@@ -210,12 +410,12 @@ def request(url, data=None, headers=None, method=None, timeout=120):
     raise InstallError(f"request to {url} failed: {last_error}")
 
 
-def get_json(url, headers=None):
-    return json.loads(request(url, headers=headers))
+def get_json(url, headers=None, allowed_hosts=API_HOSTS):
+    return json.loads(request(url, headers=headers, allowed_hosts=allowed_hosts))
 
 
-def post_json(url, data, headers=None):
-    return json.loads(request(url, data=data, headers=headers, method="POST"))
+def post_json(url, data, headers=None, allowed_hosts=API_HOSTS):
+    return json.loads(request(url, data=data, headers=headers, method="POST", allowed_hosts=allowed_hosts))
 
 
 def file_hash(path, algorithm):
@@ -226,16 +426,41 @@ def file_hash(path, algorithm):
     return digest.hexdigest()
 
 
-def download(url, destination, hashes=None, size=None):
-    """Downloads `url` to `destination` and verifies it against `hashes` ({algorithm: hex}) and `size` (bytes)."""
+def download(
+    url,
+    destination,
+    hashes=None,
+    size=None,
+    allowed_hosts=ALLOWED_REDIRECT_HOSTS,
+    require_hash=False,
+    cancel_event=None,
+):
+    """Downloads `url` to `destination` and verifies all provided `hashes` and `size`."""
+    effective_hashes = {alg: exp for alg, exp in (hashes or {}).items() if exp}
+    if require_hash and not effective_hashes:
+        raise SecurityError(f"no cryptographic hash provided for {destination.name}")
+
+    validate_url(url, allowed_hosts=allowed_hosts, resolve_dns=False)
+    opener = build_safe_opener(allowed_hosts)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_name(destination.name + ".part")
+    partial = destination.with_name(
+        f"{destination.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part"
+    )
     last_error = None
     for attempt in range(1, 7):
+        if cancel_event is not None and cancel_event.is_set():
+            partial.unlink(missing_ok=True)
+            raise InstallError(f"download of {destination.name} cancelled")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=120) as response, open(partial, "wb") as out:
-                shutil.copyfileobj(response, out, 1024 * 1024)
+            with opener.open(req, timeout=120) as response, open(partial, "wb") as out:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InstallError(f"download of {destination.name} cancelled")
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
                 # urllib asks for no compression, so Content-Length is the file's size unless a server encodes anyway
                 encoded = response.headers.get("Content-Encoding", "identity").lower() != "identity"
                 announced = None if encoded else response.headers.get("Content-Length")
@@ -245,21 +470,24 @@ def download(url, destination, hashes=None, size=None):
                 raise InstallError(f"download of {destination.name} was cut short: got {received} of {announced} bytes")
             if size and received != size:
                 raise InstallError(f"size mismatch for {destination.name}: expected {size} bytes, got {received}")
-            for algorithm, expected in (hashes or {}).items():
-                if not expected:
-                    continue
+            for algorithm, expected in effective_hashes.items():
                 actual = file_hash(partial, algorithm)
                 if actual.lower() != expected.lower():
                     raise InstallError(f"{algorithm} mismatch for {destination.name}: expected {expected}, got {actual}")
-                break
             partial.replace(destination)
             return
+        except SecurityError:
+            partial.unlink(missing_ok=True)
+            raise
         except urllib.error.HTTPError as err:
             last_error = err
             if err.code not in RETRYABLE_STATUS:
                 partial.unlink(missing_ok=True)
                 raise InstallError(f"download of {destination.name} failed with HTTP {err.code}") from err
         except InstallError as err:
+            if cancel_event is not None and cancel_event.is_set():
+                partial.unlink(missing_ok=True)
+                raise
             # a short file or a hash mismatch is usually a truncated transfer, retry it
             last_error = err
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
@@ -267,8 +495,15 @@ def download(url, destination, hashes=None, size=None):
         partial.unlink(missing_ok=True)
         delay = 15 if isinstance(last_error, urllib.error.HTTPError) and last_error.code == 429 else 2**attempt
         log(f"download of {destination.name} failed ({last_error}), retrying in {delay}s ({attempt}/6)")
-        time.sleep(delay)
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise InstallError(f"download of {destination.name} cancelled")
+        else:
+            time.sleep(delay)
     raise InstallError(f"download of {destination.name} failed: {last_error}")
+
+
+# ----------------------------------------------------------- path / FS safety
 
 
 def safe_relative(path):
@@ -276,18 +511,107 @@ def safe_relative(path):
     if not path or "\\" in path or "\x00" in path:
         return None
     rel = PurePosixPath(path)
-    if rel.is_absolute() or any(part in ("", ".", "..") for part in rel.parts):
+    if rel.is_absolute() or not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
         return None
     if ":" in rel.parts[0]:
         return None
     return rel
 
 
+def validate_server_jarfile(value=None):
+    """Validates SERVER_JARFILE so egg variables can never escape ROOT."""
+    raw = SERVER_JARFILE if value is None else value
+    rel = safe_relative(raw)
+    if rel is None or rel.parts[0] == TMP.name:
+        raise InstallError(f"unsafe SERVER_JARFILE: {raw!r}")
+    return rel
+
+
+def safe_dest(rel, allow_leaf_symlink=False):
+    """Resolves `rel` under `ROOT`, rejecting symlink traversal on every ancestor (and leaf by default)."""
+    if isinstance(rel, PurePosixPath):
+        normalized = safe_relative(rel.as_posix())
+    else:
+        normalized = safe_relative(str(rel))
+    if normalized is None:
+        raise InstallError(f"unsafe destination path: {rel!r}")
+
+    root_resolved = ROOT.resolve()
+    current = ROOT
+    parts = normalized.parts
+    for index, part in enumerate(parts):
+        current = current / part
+        is_leaf = index == len(parts) - 1
+        if current.is_symlink() and not (allow_leaf_symlink and is_leaf):
+            raise InstallError(f"refusing to follow symlink at {normalized.as_posix()}")
+
+    if allow_leaf_symlink and current.is_symlink():
+        resolved = current.parent.resolve() / current.name
+    else:
+        resolved = current.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise InstallError(f"destination escapes server root: {normalized.as_posix()}")
+    return current
+
+
 def remove_path(path):
+    """Removes a file, symlink, or directory without ever following symlinks."""
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
     elif path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def atomic_write_text(rel, content):
+    """Writes UTF-8 text atomically to `safe_dest(rel)` via a sibling temp file + os.replace()."""
+    dest = safe_dest(rel)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def read_zip_limited(archive, name, max_bytes=MAX_MANIFEST_BYTES):
+    """Reads a zip member with an upper byte bound (defends against spoofed headers / zip bombs)."""
+    info = archive.getinfo(name)
+    if info.file_size > max_bytes:
+        raise InstallError(f"{name} exceeds maximum allowed size ({max_bytes} bytes)")
+    with archive.open(info) as source:
+        data = source.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise InstallError(f"{name} exceeds maximum allowed size ({max_bytes} bytes)")
+    return data
+
+
+def extract_member_limited(archive, info, destination, budget):
+    """Extracts a single zip member while enforcing total file count and byte budgets."""
+    budget["files"] += 1
+    if budget["files"] > MAX_EXTRACT_FILES:
+        raise InstallError(f"archive exceeds maximum file count ({MAX_EXTRACT_FILES})")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    remove_path(destination)
+    try:
+        with archive.open(info) as source, open(destination, "wb") as out:
+            while True:
+                chunk = source.read(256 * 1024)
+                if not chunk:
+                    break
+                budget["bytes"] += len(chunk)
+                if budget["bytes"] > MAX_EXTRACT_BYTES:
+                    raise InstallError(f"archive exceeds maximum extracted size ({MAX_EXTRACT_BYTES} bytes)")
+                out.write(chunk)
+    except BaseException:
+        remove_path(destination)
+        raise
 
 
 def minecraft_version_key(version):
@@ -348,9 +672,20 @@ def modrinth_ids(urls):
     return None, None
 
 
+def deduplicate_pack_files(files):
+    """Deduplicates PackFile targets while preserving order (last entry wins)."""
+    deduped = {}
+    for item in files:
+        key = item.target
+        if key in deduped:
+            del deduped[key]
+        deduped[key] = item
+    return list(deduped.values())
+
+
 def parse_modrinth(archive):
     try:
-        index = json.loads(archive.read("modrinth.index.json"))
+        index = json.loads(read_zip_limited(archive, "modrinth.index.json"))
     except KeyError as err:
         raise InstallError("the modpack archive has no modrinth.index.json") from err
     if index.get("game") != "minecraft":
@@ -376,8 +711,14 @@ def parse_modrinth(archive):
         urls = [url for url in entry.get("downloads") or [] if host_allowed(url, MRPACK_HOSTS)]
         if not urls:
             raise InstallError(f"{rel} has no download from an allowed host")
-        hashes = entry.get("hashes") or {}
-        verified = {"sha512": hashes["sha512"]} if hashes.get("sha512") else {"sha1": hashes.get("sha1", "")}
+        raw_hashes = entry.get("hashes") or {}
+        verified = {
+            alg: str(raw_hashes[alg]).strip().lower()
+            for alg in ("sha512", "sha256", "sha1", "md5")
+            if raw_hashes.get(alg) and str(raw_hashes[alg]).strip()
+        }
+        if not verified:
+            raise InstallError(f"{rel} has no cryptographic hash in modrinth.index.json")
         project_id, version_id = modrinth_ids(urls)
         files.append(PackFile(rel, urls, verified, str(rel), "modrinth", project_id, version_id))
 
@@ -386,7 +727,7 @@ def parse_modrinth(archive):
         "version": index.get("versionId") or VERSION_NAME,
         "minecraft": minecraft,
         "loader": loader,
-        "files": files,
+        "files": deduplicate_pack_files(files),
         "missing": [],
         "client_skipped": skipped,
         "overrides": ["overrides", "server-overrides"],
@@ -415,14 +756,30 @@ def modrinth_copies(sha1_hashes):
             continue
         for sha1, version in versions.items():
             for file in version.get("files") or []:
-                if (file.get("hashes") or {}).get("sha1", "").lower() == sha1.lower() and host_allowed(file.get("url", ""), MRPACK_HOSTS):
+                if (file.get("hashes") or {}).get("sha1", "").lower() == sha1.lower() and host_allowed(
+                    file.get("url", ""), MRPACK_HOSTS
+                ):
                     found[sha1.lower()] = file["url"]
     return found
 
 
+def curseforge_hashes_of(file):
+    """Extracts SHA-1 (algo=1) and/or MD5 (algo=2) hashes from a CurseForge file record."""
+    hashes = {}
+    for item in file.get("hashes") or []:
+        val = str(item.get("value") or "").strip().lower()
+        if not val:
+            continue
+        if item.get("algo") == 1:
+            hashes["sha1"] = val
+        elif item.get("algo") == 2:
+            hashes["md5"] = val
+    return hashes
+
+
 def parse_curseforge(archive):
     try:
-        manifest = json.loads(archive.read("manifest.json"))
+        manifest = json.loads(read_zip_limited(archive, "manifest.json"))
     except KeyError as err:
         raise InstallError("the modpack archive has no manifest.json") from err
 
@@ -452,18 +809,11 @@ def parse_curseforge(archive):
         for mod in post_json(f"{CURSEFORGE_API}/v1/mods", {"modIds": batch, "filterPcOnly": False}, headers).get("data") or []:
             cf_mods[int(mod["id"])] = mod
 
-    def sha1_of(file):
-        for item in file.get("hashes") or []:
-            if item.get("algo") == 1:
-                return str(item.get("value", "")).lower()
-        return ""
-
-    blocked = [f for f in cf_files.values() if not f.get("downloadUrl")]
-    fallbacks = modrinth_copies({sha1_of(f) for f in blocked if sha1_of(f)}) if blocked else {}
-
-    files = []
-    missing = []
+    # First pass: validate filenames and filter out skipped files so we never look up
+    # skipped client-only files or resource/shader packs on Modrinth.
+    kept = []
     skipped = []
+    blocked_sha1s = set()
     for entry in entries:
         file = cf_files.get(int(entry["fileID"]))
         mod = cf_mods.get(int(entry["projectID"])) or {}
@@ -484,42 +834,62 @@ def parse_curseforge(archive):
             skipped.append(filename)
             continue
 
+        hashes = curseforge_hashes_of(file)
+        if not file.get("downloadUrl") and hashes.get("sha1"):
+            blocked_sha1s.add(hashes["sha1"])
+        kept.append((entry, file, mod, mod_name, filename, class_id, hashes))
+
+    fallbacks = modrinth_copies(blocked_sha1s) if blocked_sha1s else {}
+
+    files = []
+    missing = []
+    for entry, file, mod, mod_name, filename, class_id, hashes in kept:
         if class_id == CF_CLASS_DATAPACKS:
             target = ("@datapacks", filename)
         else:
             target = PurePosixPath("mods") / filename
 
-        sha1 = sha1_of(file)
+        sha1 = hashes.get("sha1", "")
         url = file.get("downloadUrl")
         if url and not host_allowed(url, CURSEFORGE_HOSTS):
             raise InstallError(f"{filename} has a download URL on an unexpected host: {host_of(url)}")
-        if not url and sha1 in fallbacks:
+        if not url and sha1 and sha1 in fallbacks:
             log(f"{filename} blocks third-party downloads on CurseForge, using the identical Modrinth copy")
             url = fallbacks[sha1]
         if not url:
             slug = mod.get("slug") or entry["projectID"]
+            section = "data-packs" if class_id == CF_CLASS_DATAPACKS else "mc-mods"
             missing.append(
                 {
                     "name": mod_name,
                     "file": filename,
                     "target": str(target[1] if isinstance(target, tuple) else target),
-                    "url": f"https://www.curseforge.com/minecraft/mc-mods/{slug}/files/{entry['fileID']}",
+                    "url": f"https://www.curseforge.com/minecraft/{section}/{slug}/files/{entry['fileID']}",
                 }
             )
             continue
+        if not hashes:
+            raise InstallError(f"{filename} has no cryptographic hash from CurseForge")
         files.append(
-            PackFile(target, [url], {"sha1": sha1}, filename, "curseforge", str(entry["projectID"]), str(entry["fileID"]))
+            PackFile(target, [url], hashes, filename, "curseforge", str(entry["projectID"]), str(entry["fileID"]))
         )
+
+    raw_overrides = manifest.get("overrides")
+    if raw_overrides is None or str(raw_overrides).strip() == "":
+        overrides_list = ["overrides"]
+    else:
+        normalized_override = str(raw_overrides).strip().strip("/")
+        overrides_list = [normalized_override]
 
     return {
         "name": manifest.get("name") or PACK_NAME,
         "version": manifest.get("version") or VERSION_NAME,
         "minecraft": minecraft,
         "loader": loader,
-        "files": files,
+        "files": deduplicate_pack_files(files),
         "missing": missing,
         "client_skipped": skipped,
-        "overrides": [str(manifest.get("overrides") or "overrides")],
+        "overrides": overrides_list,
     }
 
 
@@ -533,19 +903,35 @@ def stage_path(target):
 
 
 def stage_files(files):
+    files = deduplicate_pack_files(files)
     total = len(files)
     if total == 0:
         return
     done = 0
+    cancel_event = threading.Event()
+    allowed_hosts = tuple(dict.fromkeys(MRPACK_DOWNLOAD_HOSTS + CURSEFORGE_HOSTS))
 
     def fetch(item):
         last = None
         for url in item.urls:
+            if cancel_event.is_set():
+                raise InstallError(f"download of {item.label} cancelled")
             try:
-                download(url, stage_path(item.target), item.hashes)
+                download(
+                    url,
+                    stage_path(item.target),
+                    item.hashes,
+                    allowed_hosts=allowed_hosts,
+                    require_hash=True,
+                    cancel_event=cancel_event,
+                )
                 return item
+            except SecurityError:
+                cancel_event.set()
+                raise
             except InstallError as err:
                 last = err
+        cancel_event.set()
         raise last
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -555,15 +941,19 @@ def stage_files(files):
                 item = future.result()
                 done += 1
                 log(f"downloaded {done}/{total}: {item.label}")
-                progress(10 + done * 65 / total, f"Downloading files ({done}/{total})")
+                progress(10 + done * 60 / total, f"Downloading files ({done}/{total})")
         except BaseException:
+            cancel_event.set()
             for future in futures:
                 future.cancel()
             raise
 
 
 def level_name():
-    properties = ROOT / "server.properties"
+    try:
+        properties = safe_dest("server.properties")
+    except InstallError:
+        return "world"
     if properties.is_file():
         for line in properties.read_text(encoding="utf-8", errors="replace").splitlines():
             key, sep, value = line.partition("=")
@@ -574,58 +964,111 @@ def level_name():
     return "world"
 
 
-def move_staged():
+def protected_names():
+    """Top-level server-operator paths, including dynamic level-name and its Nether/End dimensions."""
+    level = level_name()
+    top = PurePosixPath(level).parts[0]
+    return PROTECTED | {top, f"{top}_nether", f"{top}_the_end"}
+
+
+def should_skip_target(rel, protected, decided):
+    """Returns True if `rel` is a client-only entry or a pre-existing protected path."""
+    top = rel.parts[0]
+    if top.lower() in CLIENT_OVERRIDES:
+        return True
+    if top in protected:
+        if top not in decided:
+            existing = ROOT / top
+            decided[top] = not (existing.exists() or existing.is_symlink())
+            if not decided[top]:
+                log(f"keeping the existing {top} (not overwritten by the modpack)")
+        if not decided[top]:
+            return True
+    return False
+
+
+def move_staged(protected_decided=None):
+    """Moves staged pack files into ROOT, enforcing PROTECTED, CLIENT_OVERRIDES, and safe_dest().
+
+    Returns the list of POSIX relative paths of datapacks placed under <level>/datapacks/.
+    """
     staged_root = TMP / "files"
     if not staged_root.exists():
-        return
+        return []
+    decided = {} if protected_decided is None else protected_decided
+    protected = protected_names()
+    datapacks_placed = []
+
     datapacks = staged_root / "@datapacks"
     if datapacks.exists():
-        target_dir = ROOT / level_name() / "datapacks"
+        world_rel = safe_relative(level_name()) or PurePosixPath("world")
+        datapacks_rel = world_rel / "datapacks"
+        target_dir = safe_dest(datapacks_rel)
         target_dir.mkdir(parents=True, exist_ok=True)
-        for item in datapacks.iterdir():
-            remove_path(target_dir / item.name)
-            shutil.move(str(item), str(target_dir / item.name))
-        shutil.rmtree(datapacks)
+        for item in sorted(datapacks.iterdir()):
+            if item.is_dir():
+                continue
+            item_rel = datapacks_rel / item.name
+            dest = safe_dest(item_rel)
+            remove_path(dest)
+            shutil.move(str(item), str(dest))
+            datapacks_placed.append(item_rel.as_posix())
+        remove_path(datapacks)
+
     for path in sorted(staged_root.rglob("*")):
         if path.is_dir():
             continue
-        rel = path.relative_to(staged_root)
-        destination = ROOT / rel
+        rel = safe_relative(path.relative_to(staged_root).as_posix())
+        if rel is None:
+            raise InstallError(f"staged file has an unsafe path: {path.name!r}")
+        if should_skip_target(rel, protected, decided):
+            remove_path(path)
+            continue
+        destination = safe_dest(rel)
         destination.parent.mkdir(parents=True, exist_ok=True)
         remove_path(destination)
         shutil.move(str(path), str(destination))
+    return datapacks_placed
 
 
-def apply_overrides(archive, prefixes, placed=None):
+def apply_overrides(archive, prefixes, placed=None, protected_decided=None):
     """Extracts the override folders of the pack. Returns the top-level names it wrote.
 
-    Every written path (POSIX, relative to the server root) is added to `placed` when given."""
+    Every written path (POSIX, relative to the server root) is added to `placed` when given.
+    """
     written = set()
-    decided = {}
+    decided = {} if protected_decided is None else protected_decided
+    protected = protected_names()
+    budget = {"files": 0, "bytes": 0}
+
     for prefix in prefixes:
-        base = prefix.strip("/") + "/"
+        clean = prefix.strip().strip("/")
+        if clean:
+            if safe_relative(clean) is None:
+                raise InstallError(f"modpack has an unsafe overrides prefix: {prefix!r}")
+            base = clean + "/"
+        else:
+            base = ""
+
         for info in archive.infolist():
-            if not info.filename.startswith(base) or info.is_dir():
+            if info.is_dir():
                 continue
-            rel = safe_relative(info.filename[len(base) :])
+            if base:
+                if not info.filename.startswith(base):
+                    continue
+                inner = info.filename[len(base) :]
+            else:
+                inner = info.filename
+                if inner in PACK_META_FILES:
+                    continue
+            rel = safe_relative(inner)
             if rel is None:
                 raise InstallError(f"modpack override has an unsafe path: {info.filename!r}")
-            top = rel.parts[0]
-            if top.lower() in CLIENT_OVERRIDES:
+            if should_skip_target(rel, protected, decided):
                 continue
-            if top in PROTECTED:
-                if top not in decided:
-                    decided[top] = not (ROOT / top).exists()
-                    if not decided[top]:
-                        log(f"keeping the existing {top} (not overwritten by the modpack)")
-                if not decided[top]:
-                    continue
-            destination = ROOT / rel
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            remove_path(destination)
-            with archive.open(info) as source, open(destination, "wb") as out:
-                shutil.copyfileobj(source, out)
-            written.add(top)
+            destination = safe_dest(rel)
+            extract_member_limited(archive, info, destination, budget)
+            written.add(rel.parts[0])
             if placed is not None:
                 placed.add(rel.as_posix())
     return sorted(written)
@@ -643,9 +1086,10 @@ def tracked_mod_files(pack_files, override_paths):
         entries[path] = ("override", None, None)  # overrides are extracted after downloads and win
     files = []
     for path in sorted(entries):
-        if PurePosixPath(path).parts[0] != "mods":
+        rel = safe_relative(path)
+        if rel is None or rel.parts[0] != "mods":
             continue
-        disk = ROOT / path
+        disk = safe_dest(rel)
         if not disk.is_file():
             continue  # removed as client-only
         source, project_id, file_id = entries[path]
@@ -655,17 +1099,34 @@ def tracked_mod_files(pack_files, override_paths):
     return files
 
 
+def wipe_server_root():
+    """Deletes every entry in ROOT except TMP without following symlinks."""
+    for entry in list(ROOT.iterdir()):
+        if entry.name == TMP.name:
+            continue
+        remove_path(entry)
+
+
 def remove_previous_install(previous):
-    """Removes the mods, scripts and mod loader of the previous installation (replace mode)."""
-    remove_path(ROOT / "mods")
+    """Removes the mods, datapacks, scripts and mod loader of the previous installation (replace mode)."""
+    remove_path(safe_dest("mods", allow_leaf_symlink=True))
     if previous:
         for name in REPLACEABLE_SCRIPT_DIRS:
             if name in (previous.get("managed") or []):
-                remove_path(ROOT / name)
+                remove_path(safe_dest(name, allow_leaf_symlink=True))
+        for dp in previous.get("datapacks") or []:
+            rel = safe_relative(str(dp))
+            if rel is not None:
+                try:
+                    remove_path(safe_dest(rel, allow_leaf_symlink=True))
+                except InstallError:
+                    pass
+    jar_rel = validate_server_jarfile(SERVER_JARFILE)
     for name in (
         "libraries",
         ".fabric",
         ".quilt",
+        ".mcvc-type.json",
         "versions",
         "run.sh",
         "run.bat",
@@ -673,14 +1134,16 @@ def remove_previous_install(previous):
         "fabric-server-launch.jar",
         "fabric-server-launcher.properties",
         "quilt-server-launch.jar",
-        SERVER_JARFILE,
+        "quilt-server-launcher.properties",
+        jar_rel.as_posix(),
     ):
         rel = safe_relative(name)
         if rel is not None:
-            remove_path(ROOT / rel)
-    for pattern in ("forge-*.jar", "neoforge-*.jar", "minecraft_server*.jar"):
+            remove_path(safe_dest(rel, allow_leaf_symlink=True))
+    for pattern in ("forge-*.jar", "neoforge-*.jar", "minecraft_server*.jar", "fabric-server-mc.*.jar"):
         for path in ROOT.glob(pattern):
-            remove_path(path)
+            if path.parent == ROOT:
+                remove_path(path)
 
 
 # ------------------------------------------------------------ loader install
@@ -688,18 +1151,76 @@ def remove_previous_install(previous):
 
 def mcjars_build(kind, minecraft, version):
     try:
-        builds = get_json(f"{MCJARS_API}/builds/{kind}/{urllib.parse.quote(minecraft)}").get("builds") or []
+        url = f"{MCJARS_API}/builds/{urllib.parse.quote(kind, safe='')}/{urllib.parse.quote(minecraft, safe='')}"
+        builds = get_json(url).get("builds") or []
     except InstallError as err:
         log(f"mcjars lookup failed: {err}")
         return None, []
-    wanted = {version, version.removeprefix(f"{minecraft}-")}
+    wanted = {version, version.removeprefix(f"{minecraft}-"), f"{minecraft}-{version}"}
     for build in builds:
         if str(build.get("projectVersionId")) in wanted or str(build.get("name")) in wanted:
             return build, builds
     return None, builds
 
 
-def run_mcjars_installation(build):
+def resolve_mcjars_location(raw_location):
+    """Normalizes an mcjars unzip location without using str.strip('./')."""
+    loc = str("." if raw_location is None else raw_location).strip()
+    if loc in ("", ".", "./"):
+        return PurePosixPath(".")
+    while loc.startswith("./"):
+        loc = loc[2:]
+    loc = loc.rstrip("/")
+    if loc in ("", "."):
+        return PurePosixPath(".")
+    rel = safe_relative(loc)
+    if rel is None:
+        raise InstallError(f"mcjars returned an unsafe installation path: {raw_location!r}")
+    return rel
+
+
+def normalize_zip_member(filename):
+    """Normalizes a zip member path, returning None to skip root entries or raising InstallError if unsafe."""
+    name = filename.rstrip("/")
+    if name in ("", "."):
+        return None
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        return None
+    rel = safe_relative(name)
+    if rel is None:
+        raise InstallError(f"loader archive has an unsafe path: {filename!r}")
+    return rel
+
+
+def stage_mcjars_downloads(build, stage_dir):
+    """Downloads all mcjars 'download' steps into `stage_dir` after validating URLs and paths."""
+    staged = {}
+    for step_group in build.get("installation") or []:
+        for step in step_group:
+            if step.get("type") != "download":
+                continue
+            rel = safe_relative(str(step.get("file") or ""))
+            if rel is None:
+                raise InstallError("mcjars returned an unsafe installation path")
+            step_url = str(step.get("url") or "")
+            validate_url(step_url, allowed_hosts=LOADER_HOSTS, resolve_dns=False)
+            log(f"downloading {rel}")
+            size = step.get("size")
+            dest = stage_dir / rel
+            download(
+                step_url,
+                dest,
+                size=size if isinstance(size, int) and size > 0 else None,
+                allowed_hosts=LOADER_HOSTS,
+            )
+            staged[rel.as_posix()] = dest
+    return staged
+
+
+def run_mcjars_installation(build, staged_downloads=None):
+    budget = {"files": 0, "bytes": 0}
     for step_group in build.get("installation") or []:
         for step in step_group:
             kind = step.get("type")
@@ -707,32 +1228,44 @@ def run_mcjars_installation(build):
                 rel = safe_relative(str(step.get("file") or ""))
                 if rel is None:
                     raise InstallError("mcjars returned an unsafe installation path")
-                log(f"downloading {rel}")
-                size = step.get("size")
-                download(step["url"], ROOT / rel, size=size if isinstance(size, int) and size > 0 else None)
+                dest = safe_dest(rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if staged_downloads and rel.as_posix() in staged_downloads and staged_downloads[rel.as_posix()].is_file():
+                    remove_path(dest)
+                    shutil.move(str(staged_downloads[rel.as_posix()]), str(dest))
+                else:
+                    step_url = str(step.get("url") or "")
+                    validate_url(step_url, allowed_hosts=LOADER_HOSTS, resolve_dns=False)
+                    log(f"downloading {rel}")
+                    size = step.get("size")
+                    download(
+                        step_url,
+                        dest,
+                        size=size if isinstance(size, int) and size > 0 else None,
+                        allowed_hosts=LOADER_HOSTS,
+                    )
             elif kind == "unzip":
                 rel = safe_relative(str(step.get("file") or ""))
-                location = safe_relative(str(step.get("location") or ".").strip("./") or "x")
-                if rel is None or location is None:
+                if rel is None:
                     raise InstallError("mcjars returned an unsafe installation path")
-                target = ROOT if str(step.get("location") or ".").strip("./") == "" else ROOT / location
-                with zipfile.ZipFile(ROOT / rel) as archive:
+                loc_rel = resolve_mcjars_location(step.get("location"))
+                zip_src = safe_dest(rel)
+                with zipfile.ZipFile(zip_src) as archive:
                     for info in archive.infolist():
-                        member = safe_relative(info.filename.rstrip("/"))
+                        member = normalize_zip_member(info.filename)
                         if member is None:
-                            raise InstallError(f"loader archive has an unsafe path: {info.filename!r}")
-                        destination = target / member
+                            continue
+                        target_rel = member if loc_rel == PurePosixPath(".") else loc_rel / member
+                        destination = safe_dest(target_rel)
                         if info.is_dir():
                             destination.mkdir(parents=True, exist_ok=True)
                             continue
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        with archive.open(info) as source, open(destination, "wb") as out:
-                            shutil.copyfileobj(source, out)
+                        extract_member_limited(archive, info, destination, budget)
             elif kind == "remove":
                 rel = safe_relative(str(step.get("location") or ""))
                 if rel is None:
                     raise InstallError("mcjars returned an unsafe installation path")
-                remove_path(ROOT / rel)
+                remove_path(safe_dest(rel, allow_leaf_symlink=True))
             else:
                 raise InstallError(f"unsupported mcjars installation step: {kind}")
 
@@ -743,117 +1276,265 @@ def ensure_java(minecraft):
     java = java_home / "bin" / "java"
     if java.exists():
         return java
-    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine().lower(), "x64")
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower(), "x64"
+    )
     url = f"https://api.adoptium.net/v3/binary/latest/{feature}/ga/linux/{arch}/jre/hotspot/normal/eclipse"
     archive_path = TMP / f"jre-{feature}.tar.gz"
     log(f"downloading a Java {feature} runtime to run the loader installer")
-    download(url, archive_path)
+    download(url, archive_path, allowed_hosts=ADOPTIUM_HOSTS)
     extract_to = TMP / f"jre-{feature}-extract"
+    remove_path(extract_to)
     with tarfile.open(archive_path) as archive:
         archive.extractall(extract_to, filter="data")
-    top = next(extract_to.iterdir())
-    top.rename(java_home)
-    shutil.rmtree(extract_to, ignore_errors=True)
+    entries = list(extract_to.iterdir())
+    if not entries:
+        raise InstallError("downloaded Java runtime archive was empty")
+    entries[0].rename(java_home)
+    remove_path(extract_to)
     archive_path.unlink(missing_ok=True)
     return java
 
 
-def run_official_installer(loader, version, minecraft):
+def sanitized_subprocess_env(java_path):
+    """Builds a minimal environment without secrets for invoking Java loader installers."""
+    java_user_home = TMP / "java-home"
+    java_user_home.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(java_user_home),
+        "JAVA_HOME": str(java_path.parent.parent),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+    }
+
+
+def official_installer_url(loader, version, minecraft):
     if loader == "forge":
         full = version if version.startswith(f"{minecraft}-") else f"{minecraft}-{version}"
-        url = f"https://maven.minecraftforge.net/net/minecraftforge/forge/{full}/forge-{full}-installer.jar"
-    elif minecraft == "1.20.1":
+        q_full = urllib.parse.quote(full, safe="")
+        return f"https://maven.minecraftforge.net/net/minecraftforge/forge/{q_full}/forge-{q_full}-installer.jar"
+    if minecraft == "1.20.1":
         full = version if version.startswith("1.20.1-") else f"1.20.1-{version}"
-        url = f"https://maven.neoforged.net/releases/net/neoforged/forge/{full}/forge-{full}-installer.jar"
-    else:
-        url = f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
+        q_full = urllib.parse.quote(full, safe="")
+        return f"https://maven.neoforged.net/releases/net/neoforged/forge/{q_full}/forge-{q_full}-installer.jar"
+    q_ver = urllib.parse.quote(version, safe="")
+    return f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{q_ver}/neoforge-{q_ver}-installer.jar"
 
-    java = ensure_java(minecraft)
-    installer = TMP / "loader-installer.jar"
-    log(f"downloading the official {loader} {version} installer")
-    download(url, installer)
+
+def place_forge_server_jar():
+    """Places Forge launcher jar at SERVER_JARFILE, preserving forge-*-shim.jar for interop."""
+    jar_rel = validate_server_jarfile(SERVER_JARFILE)
+    jars = [
+        p
+        for p in ROOT.glob("forge-*.jar")
+        if p.parent == ROOT and not p.is_symlink() and "installer" not in p.name
+    ]
+    if not jars:
+        return
+    # Prefer Forge 1.20.3+ shim jar, then classic non-universal/universal jars.
+    jars.sort(key=lambda p: (not p.name.endswith("-shim.jar"), "universal" in p.name, p.name))
+    chosen = jars[0]
+    target = safe_dest(jar_rel)
+    if chosen.resolve() == target.resolve():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    remove_path(target)
+    if chosen.name.endswith("-shim.jar"):
+        # Keep forge-*-shim.jar intact so run.sh and MC-Mod-Installer's forge_shim() keep working.
+        shutil.copyfile(chosen, target)
+    else:
+        chosen.rename(target)
+
+
+def run_official_installer(loader, version, minecraft, installer=None, java=None):
+    if java is None:
+        java = ensure_java(minecraft)
+    if installer is None:
+        url = official_installer_url(loader, version, minecraft)
+        installer = TMP / "loader-installer.jar"
+        log(f"downloading the official {loader} {version} installer")
+        download(url, installer, allowed_hosts=LOADER_HOSTS)
     log(f"running the {loader} installer, this can take a few minutes")
-    result = subprocess.run(
-        [str(java), "-jar", str(installer), "--installServer", str(ROOT)],
-        cwd=str(ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            [str(java), "-jar", str(installer), "--installServer", str(ROOT)],
+            cwd=str(ROOT),
+            env=sanitized_subprocess_env(java),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=INSTALLER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise InstallError(f"the {loader} installer timed out after {INSTALLER_TIMEOUT_SECONDS}s") from err
     for line in result.stdout.splitlines()[-25:]:
         log(f"  {line}")
     if result.returncode != 0:
         raise InstallError(f"the {loader} installer exited with code {result.returncode}")
     for leftover in ROOT.glob("*installer.jar.log"):
-        leftover.unlink(missing_ok=True)
+        if leftover.parent == ROOT:
+            remove_path(leftover)
 
     if expose_unix_args():
         log("installed a modern Forge/NeoForge server; the startup command must use @unix_args.txt")
         return
-    jars = [p for p in ROOT.glob("forge-*.jar") if "installer" not in p.name]
-    if jars:
-        jars.sort(key=lambda p: ("universal" in p.name, p.name))
-        target = ROOT / SERVER_JARFILE
-        remove_path(target)
-        jars[0].rename(target)
+    place_forge_server_jar()
 
 
 def expose_unix_args():
     """Modern Forge/NeoForge start through @unix_args.txt; copies it to the server root like the stock Forge eggs
     do, so `@unix_args.txt` startups work. Returns whether the installed loader has one."""
-    args = sorted(ROOT.glob("libraries/net/*/*/*/unix_args.txt"))
+    root_resolved = ROOT.resolve()
+    args = []
+    for candidate in sorted(ROOT.glob("libraries/net/*/*/*/unix_args.txt")):
+        rel = safe_relative(candidate.relative_to(ROOT).as_posix())
+        if rel is None:
+            continue
+        try:
+            checked = safe_dest(rel)
+        except InstallError:
+            continue
+        if checked.is_file() and checked.resolve().is_relative_to(root_resolved):
+            args.append(checked)
     if not args:
         return False
-    shutil.copyfile(args[-1], ROOT / "unix_args.txt")
+    dest = safe_dest("unix_args.txt")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".unix_args.txt.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        os.close(fd)
+        shutil.copyfile(args[-1], tmp_name)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return True
 
 
-def fabric_meta_launcher(minecraft, version):
+def fabric_meta_launcher(minecraft, version, destination=None):
     installers = get_json("https://meta.fabricmc.net/v2/versions/installer")
+    if not installers:
+        raise InstallError("meta.fabricmc.net returned no installer versions")
     stable = next((item for item in installers if item.get("stable")), installers[0])
+    installer_version = str(stable.get("version") or "")
+    if not installer_version:
+        raise InstallError("meta.fabricmc.net returned an invalid installer version")
     url = (
         "https://meta.fabricmc.net/v2/versions/loader/"
-        f"{urllib.parse.quote(minecraft)}/{urllib.parse.quote(version)}/{stable['version']}/server/jar"
+        f"{urllib.parse.quote(minecraft, safe='')}/"
+        f"{urllib.parse.quote(version, safe='')}/"
+        f"{urllib.parse.quote(installer_version, safe='')}/server/jar"
     )
-    download(url, ROOT / SERVER_JARFILE)
+    target = destination if destination is not None else safe_dest(validate_server_jarfile(SERVER_JARFILE))
+    download(url, target, allowed_hosts=LOADER_HOSTS)
 
 
-def install_loader(loader, version, minecraft):
+def pick_fallback_build(builds):
+    """Picks the first non-experimental build, falling back to the first available experimental build."""
+    return next((b for b in builds if not b.get("experimental")), builds[0] if builds else None)
+
+
+def prepare_loader(loader, version, minecraft):
+    """Resolves and stages all loader artifacts in TMP before touching existing server files."""
     if not minecraft:
         raise InstallError("the modpack does not declare a Minecraft version")
     kind = {"fabric": "FABRIC", "quilt": "QUILT", "forge": "FORGE", "neoforge": "NEOFORGE"}[loader]
+    stage_dir = TMP / "loader"
+    stage_dir.mkdir(parents=True, exist_ok=True)
     build, builds = mcjars_build(kind, minecraft, version)
     if build:
-        log(f"installing {loader} {version} for Minecraft {minecraft}")
-        run_mcjars_installation(build)
-    elif loader == "fabric":
-        log(f"installing fabric {version} for Minecraft {minecraft} from meta.fabricmc.net")
-        fabric_meta_launcher(minecraft, version)
-    elif loader in ("forge", "neoforge"):
+        log(f"staging {loader} {version} for Minecraft {minecraft}")
+        staged = stage_mcjars_downloads(build, stage_dir)
+        return {"strategy": "mcjars", "loader": loader, "build": build, "staged": staged}
+    if loader == "fabric":
+        log(f"staging fabric {version} for Minecraft {minecraft} from meta.fabricmc.net")
+        staged_jar = stage_dir / "fabric-server.jar"
+        fabric_meta_launcher(minecraft, version, destination=staged_jar)
+        return {"strategy": "fabric_meta", "loader": loader, "jar": staged_jar}
+    if loader in ("forge", "neoforge"):
         try:
-            run_official_installer(loader, version, minecraft)
+            url = official_installer_url(loader, version, minecraft)
+            installer = stage_dir / "loader-installer.jar"
+            log(f"downloading the official {loader} {version} installer")
+            download(url, installer, allowed_hosts=LOADER_HOSTS)
+            java = ensure_java(minecraft)
+            return {
+                "strategy": "official",
+                "loader": loader,
+                "version": version,
+                "minecraft": minecraft,
+                "installer": installer,
+                "java": java,
+                "builds": builds,
+            }
         except InstallError as err:
-            fallback = next((b for b in builds if not b.get("experimental")), None)
+            fallback = pick_fallback_build(builds)
+            if not fallback:
+                raise
+            log(f"{err}; falling back to {loader} {fallback.get('name')}")
+            staged = stage_mcjars_downloads(fallback, stage_dir)
+            return {"strategy": "mcjars", "loader": loader, "build": fallback, "staged": staged}
+    fallback = pick_fallback_build(builds)
+    if not fallback:
+        raise InstallError(f"no {loader} build is available for Minecraft {minecraft}")
+    log(f"{loader} {version} is unavailable, staging {fallback.get('name')} instead")
+    staged = stage_mcjars_downloads(fallback, stage_dir)
+    return {"strategy": "mcjars", "loader": loader, "build": fallback, "staged": staged}
+
+
+def apply_loader(plan):
+    """Applies a prepared loader plan onto ROOT."""
+    loader = plan["loader"]
+    strategy = plan["strategy"]
+    jar_rel = validate_server_jarfile(SERVER_JARFILE)
+
+    if strategy == "mcjars":
+        run_mcjars_installation(plan["build"], staged_downloads=plan.get("staged"))
+    elif strategy == "fabric_meta":
+        target = safe_dest(jar_rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        remove_path(target)
+        shutil.move(str(plan["jar"]), str(target))
+    elif strategy == "official":
+        try:
+            run_official_installer(
+                loader,
+                plan["version"],
+                plan["minecraft"],
+                installer=plan["installer"],
+                java=plan["java"],
+            )
+        except InstallError as err:
+            fallback = pick_fallback_build(plan.get("builds") or [])
             if not fallback:
                 raise
             log(f"{err}; falling back to {loader} {fallback.get('name')}")
             run_mcjars_installation(fallback)
     else:
-        fallback = next((b for b in builds if not b.get("experimental")), builds[0] if builds else None)
-        if not fallback:
-            raise InstallError(f"no {loader} build is available for Minecraft {minecraft}")
-        log(f"{loader} {version} is unavailable, installing {fallback.get('name')} instead")
-        run_mcjars_installation(fallback)
+        raise InstallError(f"unknown loader plan strategy: {strategy!r}")
+
     # mcjars builds start with `java -jar server.jar`; Forge/NeoForge eggs start with `@unix_args.txt`, so offer both
     if loader in ("forge", "neoforge"):
-        expose_unix_args()
+        if not expose_unix_args():
+            target = safe_dest(jar_rel)
+            if not target.exists():
+                place_forge_server_jar()
 
     produced = ROOT / "server.jar"
-    if SERVER_JARFILE != "server.jar" and produced.exists():
-        target = ROOT / SERVER_JARFILE
+    if jar_rel.as_posix() != "server.jar" and produced.exists() and not produced.is_symlink():
+        target = safe_dest(jar_rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         remove_path(target)
         produced.rename(target)
+
+
+def install_loader(loader, version, minecraft):
+    """Stages and applies a mod loader (convenience wrapper)."""
+    plan = prepare_loader(loader, version, minecraft)
+    apply_loader(plan)
 
 
 # ------------------------------------------------------- client-only cleanup
@@ -874,13 +1555,19 @@ def read_mod_metadata(jar):
         with zipfile.ZipFile(jar) as archive:
             names = set(archive.namelist())
             if "fabric.mod.json" in names:
-                data = json.loads(archive.read("fabric.mod.json").decode("utf-8", errors="replace"), strict=False)
+                data = json.loads(
+                    read_zip_limited(archive, "fabric.mod.json", MAX_MOD_METADATA_BYTES).decode("utf-8", errors="replace"),
+                    strict=False,
+                )
                 if data.get("id"):
                     ids.add(str(data["id"]).lower())
                 client_only = client_only or data.get("environment") == "client"
                 required.update(str(key).lower() for key in (data.get("depends") or {}))
             if "quilt.mod.json" in names:
-                data = json.loads(archive.read("quilt.mod.json").decode("utf-8", errors="replace"), strict=False)
+                data = json.loads(
+                    read_zip_limited(archive, "quilt.mod.json", MAX_MOD_METADATA_BYTES).decode("utf-8", errors="replace"),
+                    strict=False,
+                )
                 loader = data.get("quilt_loader") or {}
                 if loader.get("id"):
                     ids.add(str(loader["id"]).lower())
@@ -892,21 +1579,33 @@ def read_mod_metadata(jar):
             for meta in ("META-INF/mods.toml", "META-INF/neoforge.mods.toml"):
                 if meta not in names:
                     continue
+                is_neoforge_toml = meta == "META-INF/neoforge.mods.toml"
                 try:
-                    data = tomllib.loads(archive.read(meta).decode("utf-8", errors="replace"))
-                except tomllib.TOMLDecodeError:
+                    raw = read_zip_limited(archive, meta, MAX_MOD_METADATA_BYTES).decode("utf-8", errors="replace")
+                    data = tomllib.loads(raw)
+                except (tomllib.TOMLDecodeError, InstallError):
                     continue
+                if data.get("clientSideOnly") is True:
+                    client_only = True
                 for mod in table_list(data.get("mods")):
                     if mod.get("modId"):
                         ids.add(str(mod["modId"]).lower())
+                    if mod.get("clientSideOnly") is True:
+                        client_only = True
                 # the spec's `[[dependencies.<modId>]]`, or a bare `[[dependencies]]` array some mods ship
                 deps = data.get("dependencies")
                 for group in deps.values() if isinstance(deps, dict) else [deps]:
                     for dep in table_list(group):
-                        mandatory = dep.get("mandatory") is True or str(dep.get("type", "")).lower() == "required"
+                        if "type" in dep:
+                            mandatory = str(dep.get("type", "")).lower() == "required"
+                        elif "mandatory" in dep:
+                            mandatory = dep.get("mandatory") is True
+                        else:
+                            # NeoForge neoforge.mods.toml defaults dependency `type` to "required".
+                            mandatory = is_neoforge_toml
                         if mandatory and str(dep.get("side", "BOTH")).upper() != "CLIENT" and dep.get("modId"):
                             required.add(str(dep["modId"]).lower())
-    except (zipfile.BadZipFile, OSError, ValueError, AttributeError, TypeError) as err:
+    except (zipfile.BadZipFile, OSError, ValueError, AttributeError, TypeError, InstallError) as err:
         # metadata in a shape not handled above: the jar is simply not treated as client-only
         log(f"could not inspect {jar.name}: {err}")
     return ids, client_only, required
@@ -921,10 +1620,10 @@ def excluded_by_admin(jar, ids):
 
 
 def remove_client_only_mods():
-    mods_dir = ROOT / "mods"
+    mods_dir = safe_dest("mods")
     if not mods_dir.is_dir():
         return []
-    jars = sorted(mods_dir.glob("*.jar"))
+    jars = [jar for jar in sorted(mods_dir.glob("*.jar")) if not jar.is_symlink() and jar.is_file()]
     metadata = {jar: read_mod_metadata(jar) for jar in jars}
 
     candidates = {}
@@ -963,14 +1662,17 @@ def remove_client_only_mods():
 
 def read_previous_marker():
     try:
-        return json.loads(MARKER.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        marker = safe_dest(MARKER.name)
+        if not marker.is_file() or marker.stat().st_size > MAX_MANIFEST_BYTES:
+            return None
+        return json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError, InstallError):
         return None
 
 
 def write_missing_file(missing):
     if not missing:
-        MISSING_FILE.unlink(missing_ok=True)
+        remove_path(safe_dest(MISSING_FILE.name, allow_leaf_symlink=True))
         return
     lines = [
         "The following modpack files block third-party downloads on CurseForge and could not be",
@@ -980,25 +1682,38 @@ def write_missing_file(missing):
     for item in missing:
         lines.append(f"- {item['name']}: {item['file']} -> {item['target']}")
         lines.append(f"  {item['url']}")
-    MISSING_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(MISSING_FILE.name, "\n".join(lines) + "\n")
 
 
 def main():
+    validate_server_jarfile(SERVER_JARFILE)
     if SOURCE not in ("modrinth", "curseforge"):
         raise InstallError(f"unknown modpack source {SOURCE!r}")
+    if INSTALL_MODE not in ("replace", "wipe"):
+        raise InstallError(f"unknown install mode {INSTALL_MODE!r}")
     allowed = MRPACK_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
     if not host_allowed(PACK_URL, allowed):
         raise InstallError(f"modpack download host is not allowed: {host_of(PACK_URL)}")
 
-    log(f"installing {PACK_NAME} {VERSION_NAME} from {SOURCE} ({'clean install' if INSTALL_MODE == 'wipe' else 'replacing the previous modpack'})")
+    log(
+        f"installing {PACK_NAME} {VERSION_NAME} from {SOURCE} "
+        f"({'clean install' if INSTALL_MODE == 'wipe' else 'replacing the previous modpack'})"
+    )
     ROOT.mkdir(parents=True, exist_ok=True)
-    previous = read_previous_marker()
-    shutil.rmtree(TMP, ignore_errors=True)
+    previous = None if INSTALL_MODE == "wipe" else read_previous_marker()
+    remove_path(TMP)
     TMP.mkdir(parents=True)
 
+    # Phase 1: Download & stage everything into TMP before touching existing server files.
     progress(2, "Downloading modpack")
     pack_path = TMP / "pack.zip"
-    download(PACK_URL, pack_path, {"sha1": PACK_SHA1} if PACK_SHA1 else None)
+    pack_allowed = MRPACK_DOWNLOAD_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
+    download(
+        PACK_URL,
+        pack_path,
+        {"sha1": PACK_SHA1} if PACK_SHA1 else None,
+        allowed_hosts=pack_allowed,
+    )
 
     with zipfile.ZipFile(pack_path) as archive:
         progress(6, "Reading modpack")
@@ -1014,23 +1729,41 @@ def main():
         progress(10, "Downloading files")
         stage_files(pack["files"])
 
-        progress(76, "Replacing previous installation")
-        remove_previous_install(previous)
-        move_staged()
+        loader_plan = None
+        if loader:
+            progress(72, f"Staging {loader[0]}")
+            loader_plan = prepare_loader(loader[0], loader[1], pack["minecraft"])
+
+        # Phase 2: All downloads and verifications succeeded; swap staged files onto ROOT.
+        if INSTALL_MODE == "wipe":
+            progress(76, "Wiping previous server files")
+            wipe_server_root()
+        else:
+            progress(76, "Replacing previous installation")
+            # Invalidate the old marker before mutating files so an interrupted swap
+            # never leaves a broken server claiming the previous modpack is still intact.
+            marker_dest = safe_dest(MARKER.name, allow_leaf_symlink=True)
+            if marker_dest.is_file() and not marker_dest.is_symlink():
+                shutil.copyfile(marker_dest, TMP / "previous-marker.json")
+            remove_path(marker_dest)
+            remove_previous_install(previous)
+
+        protected_decided = {}
+        datapacks_placed = move_staged(protected_decided)
 
         progress(80, "Applying overrides")
         override_paths = set()
-        managed = apply_overrides(archive, pack["overrides"], override_paths)
+        managed = apply_overrides(archive, pack["overrides"], override_paths, protected_decided)
 
-    if loader:
-        progress(84, f"Installing {loader[0]}")
-        install_loader(loader[0], loader[1], pack["minecraft"])
+    if loader_plan:
+        progress(84, f"Installing {loader_plan['loader']}")
+        apply_loader(loader_plan)
 
     progress(95, "Removing client-only mods")
     removed = remove_client_only_mods()
 
     if ACCEPT_EULA:
-        (ROOT / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+        atomic_write_text("eula.txt", "eula=true\n")
 
     write_missing_file(pack["missing"])
     marker = {
@@ -1045,13 +1778,14 @@ def main():
         "loader_version": loader[1] if loader else None,
         "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "managed": sorted(set(managed) | {"mods"}),
+        "datapacks": sorted(datapacks_placed),
         "removed_client_mods": removed,
         "missing_files": [item["file"] for item in pack["missing"]],
         "files": tracked_mod_files(pack["files"], override_paths),
     }
-    MARKER.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(MARKER.name, json.dumps(marker, indent=2) + "\n")
 
-    shutil.rmtree(TMP, ignore_errors=True)
+    remove_path(TMP)
     progress(100, "Done")
     if pack["missing"]:
         log(f"WARNING: {len(pack['missing'])} file(s) must be downloaded manually, see {MISSING_FILE.name}")
@@ -1064,10 +1798,10 @@ if __name__ == "__main__":
     except InstallError as err:
         log(f"installation failed: {err}")
         report_failure(str(err))
-        shutil.rmtree(TMP, ignore_errors=True)
+        remove_path(TMP)
         sys.exit(1)
     except Exception as err:  # noqa: BLE001 - surface anything unexpected in the console
         log(f"installation failed unexpectedly: {err!r}")
         report_failure(f"unexpected error: {err}")
-        shutil.rmtree(TMP, ignore_errors=True)
+        remove_path(TMP)
         sys.exit(1)

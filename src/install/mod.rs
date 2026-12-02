@@ -33,7 +33,7 @@ pub struct ScriptOptions<'a> {
 
 fn wrapper() -> String {
     format!(
-        "#!/bin/bash\nset -e\ncat > /tmp/modpack-installer.py <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\nexec python3 /tmp/modpack-installer.py\n"
+        "#!/bin/bash\nset -e\ncat > /tmp/modpack-installer.py <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\nMPI_ROOT=/mnt/server exec python3 -I /tmp/modpack-installer.py\n"
     )
 }
 
@@ -46,6 +46,7 @@ pub fn script(options: ScriptOptions<'_>) -> InstallationScript {
         );
     };
 
+    set("MPI_ROOT", "/mnt/server");
     set("MPI_SOURCE", options.provider.as_str());
     set("MPI_PACK_URL", &options.pack.url);
     set("MPI_PACK_SHA1", options.pack.sha1.as_deref().unwrap_or_default());
@@ -92,14 +93,17 @@ pub struct DockerImage {
 }
 
 /// Parses the Java version out of an egg docker image name or tag
-/// (`Java 21`, `ghcr.io/ptero-eggs/yolks:java_21`, `eclipse-temurin:17-jre`).
+/// (`Java 21`, `Java 1.8`, `ghcr.io/ptero-eggs/yolks:java_21`, `eclipse-temurin:17-jre`).
 pub fn java_version_of(value: &str) -> Option<u32> {
     static JAVA: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:java|jdk|jre|temurin|openjdk|zulu|graalvm|corretto)\D{0,3}?(\d{1,2})(?:\D|$)")
-            .expect("invalid java regex")
+        regex::Regex::new(
+            r"(?i)(?:java|jdk|jre|temurin|openjdk|zulu|graalvm|corretto)\D{0,3}?(?:1\.([78])|(\d{1,2}))(?:\D|$)",
+        )
+        .expect("invalid java regex")
     });
     JAVA.captures(value)
-        .and_then(|captures| captures[1].parse().ok())
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .and_then(|matched| matched.as_str().parse().ok())
         .filter(|version| (7..=40).contains(version))
 }
 
@@ -124,12 +128,14 @@ mod tests {
     #[test]
     fn installer_cannot_terminate_the_heredoc_early() {
         assert!(!INSTALLER.lines().any(|line| line.trim() == HEREDOC_DELIMITER));
-        assert!(wrapper().ends_with("exec python3 /tmp/modpack-installer.py\n"));
+        assert!(wrapper().ends_with("MPI_ROOT=/mnt/server exec python3 -I /tmp/modpack-installer.py\n"));
     }
 
     #[test]
     fn java_versions_are_parsed_from_image_names_and_tags() {
         assert_eq!(java_version_of("Java 21"), Some(21));
+        assert_eq!(java_version_of("Java 1.8"), Some(8));
+        assert_eq!(java_version_of("Java 1.8.0_392"), Some(8));
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:java_8"), Some(8));
         assert_eq!(java_version_of("eclipse-temurin:17-jre"), Some(17));
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:java_25"), Some(25));
