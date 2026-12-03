@@ -680,6 +680,344 @@ class InstallerTestCase(unittest.TestCase):
             self.mod.expose_unix_args()
         self.assertEqual(secret.read_text(), "keep")
 
+    # --------------------------------- v0.2.0: config preservation on replace
+
+    def test_replace_preserves_user_edited_configs_and_updates_unmodified(self):
+        mod_bytes = b"mod-v1"
+        mod_sha1 = hashlib.sha1(mod_bytes).hexdigest()
+        pack_v1 = self._make_mrpack_bytes(
+            mod_bytes,
+            mod_sha1,
+            override_files={
+                "config/edited.toml": "v1-default = true\n",
+                "config/untouched.toml": "v1-untouched = true\n",
+                "defaultconfigs/server.toml": "v1-server = 1\n",
+            },
+        )
+        pack_v2 = self._make_mrpack_bytes(
+            mod_bytes,
+            mod_sha1,
+            override_files={
+                "config/edited.toml": "v2-default = true\n",
+                "config/untouched.toml": "v2-untouched = true\n",
+                "defaultconfigs/server.toml": "v2-server = 2\n",
+            },
+        )
+
+        self.mod.SOURCE = "modrinth"
+        self.mod.INSTALL_MODE = "replace"
+        self.mod.PACK_URL = "https://cdn.modrinth.com/data/PackId/versions/V1/pack.mrpack"
+        self.mod.PACK_SHA1 = hashlib.sha1(pack_v1).hexdigest()
+        self.mod.PROJECT_ID = "PackId"
+        self.mod.VERSION_ID = "V1"
+
+        def dl(pack_bytes):
+            def _inner(url, destination, hashes=None, **kwargs):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(pack_bytes if url == self.mod.PACK_URL else mod_bytes)
+            return _inner
+
+        with mock.patch.object(self.mod, "download", side_effect=dl(pack_v1)):
+            self.mod.main()
+
+        marker_v1 = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
+        self.assertEqual(
+            marker_v1["managed_config_hashes"]["config/edited.toml"],
+            hashlib.sha256(b"v1-default = true\n").hexdigest(),
+        )
+        self.assertEqual(
+            marker_v1["managed_config_hashes"]["config/untouched.toml"],
+            hashlib.sha256(b"v1-untouched = true\n").hexdigest(),
+        )
+        self.assertEqual(
+            marker_v1["managed_config_hashes"]["defaultconfigs/server.toml"],
+            hashlib.sha256(b"v1-server = 1\n").hexdigest(),
+        )
+        self.assertEqual(marker_v1["preserved_configs"], [])
+
+        # Simulate operator editing config/edited.toml and defaultconfigs/server.toml,
+        # while leaving config/untouched.toml untouched.
+        (self.root / "config" / "edited.toml").write_text("user-custom = 42\n", encoding="utf-8")
+        (self.root / "defaultconfigs" / "server.toml").write_text("user-server = 99\n", encoding="utf-8")
+
+        self.mod.PACK_URL = "https://cdn.modrinth.com/data/PackId/versions/V2/pack.mrpack"
+        self.mod.PACK_SHA1 = hashlib.sha1(pack_v2).hexdigest()
+        self.mod.VERSION_ID = "V2"
+
+        logs = []
+        with mock.patch.object(self.mod, "download", side_effect=dl(pack_v2)), mock.patch.object(
+            self.mod, "log", side_effect=logs.append
+        ):
+            self.mod.main()
+
+        # User-edited files kept intact; new defaults saved beside them as .modpack-new
+        self.assertEqual((self.root / "config" / "edited.toml").read_text(encoding="utf-8"), "user-custom = 42\n")
+        self.assertEqual(
+            (self.root / "config" / "edited.toml.modpack-new").read_text(encoding="utf-8"),
+            "v2-default = true\n",
+        )
+        self.assertEqual((self.root / "defaultconfigs" / "server.toml").read_text(encoding="utf-8"), "user-server = 99\n")
+        self.assertEqual(
+            (self.root / "defaultconfigs" / "server.toml.modpack-new").read_text(encoding="utf-8"),
+            "v2-server = 2\n",
+        )
+        # Unmodified config updated normally without .modpack-new
+        self.assertEqual(
+            (self.root / "config" / "untouched.toml").read_text(encoding="utf-8"),
+            "v2-untouched = true\n",
+        )
+        self.assertFalse((self.root / "config" / "untouched.toml.modpack-new").exists())
+
+        marker_v2 = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
+        self.assertEqual(marker_v2["preserved_configs"], ["config/edited.toml", "defaultconfigs/server.toml"])
+        self.assertEqual(
+            marker_v2["managed_config_hashes"]["config/edited.toml"],
+            hashlib.sha256(b"v2-default = true\n").hexdigest(),
+        )
+        self.assertTrue(
+            any("keeping user-edited config config/edited.toml; new pack default saved to config/edited.toml.modpack-new" in m for m in logs),
+            f"expected preservation log, got {logs}",
+        )
+
+    def test_move_staged_preserves_user_edited_config_file(self):
+        cfg = self.root / "config" / "staged.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('{"custom": true}\n', encoding="utf-8")
+
+        staged_cfg = self.mod.TMP / "files" / "config" / "staged.json"
+        staged_cfg.parent.mkdir(parents=True)
+        staged_cfg.write_text('{"default": 2}\n', encoding="utf-8")
+
+        config_hashes = {}
+        preserved = set()
+        self.mod.move_staged(
+            {},
+            user_edited_configs={"config/staged.json"},
+            config_hashes=config_hashes,
+            preserved_configs=preserved,
+        )
+
+        self.assertEqual(cfg.read_text(encoding="utf-8"), '{"custom": true}\n')
+        self.assertEqual(
+            (self.root / "config" / "staged.json.modpack-new").read_text(encoding="utf-8"),
+            '{"default": 2}\n',
+        )
+        self.assertEqual(preserved, {"config/staged.json"})
+        self.assertEqual(config_hashes["config/staged.json"], hashlib.sha256(b'{"default": 2}\n').hexdigest())
+
+    # --------------------------------- v0.2.0: missing_file_details
+
+    def test_curseforge_missing_file_details_written_alongside_missing_files(self):
+        self.mod.CF_API_KEY = "test-key"
+        buf = io.BytesIO()
+        manifest = {
+            "name": "CFPack",
+            "version": "1.2.3",
+            "minecraft": {"version": "1.21.1", "modLoaders": []},
+            "files": [
+                {"projectID": 101, "fileID": 202, "required": True},
+                {"projectID": 303, "fileID": 404, "required": True},
+            ],
+        }
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+        pack_bytes = buf.getvalue()
+
+        def fake_post(url, data, headers=None, **kwargs):
+            if url.endswith("/v1/mods/files"):
+                return {
+                    "data": [
+                        {
+                            "id": 202,
+                            "fileName": "blocked-a.jar",
+                            "downloadUrl": None,
+                            "fileFingerprint": 3123456789,
+                            "hashes": [{"algo": 1, "value": "A" * 40}],
+                            "gameVersions": ["1.21.1"],
+                        },
+                        {
+                            "id": 404,
+                            "fileName": "blocked-b.jar",
+                            "downloadUrl": None,
+                            "hashes": [],
+                            "gameVersions": ["1.21.1"],
+                        },
+                    ]
+                }
+            if url.endswith("/v1/mods"):
+                return {
+                    "data": [
+                        {"id": 101, "name": "Blocked A", "slug": "blocked-a", "classId": self.mod.CF_CLASS_MODS},
+                        {"id": 303, "name": "Blocked B", "slug": "blocked-b", "classId": self.mod.CF_CLASS_MODS},
+                    ]
+                }
+            raise AssertionError(f"unexpected POST {url}")
+
+        self.mod.SOURCE = "curseforge"
+        self.mod.PACK_URL = "https://edge.forgecdn.net/files/1/2/pack.zip"
+        self.mod.PACK_SHA1 = hashlib.sha1(pack_bytes).hexdigest()
+        self.mod.PROJECT_ID = "999"
+        self.mod.VERSION_ID = "1000"
+
+        def dl_pack(url, destination, hashes=None, **kwargs):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(pack_bytes)
+
+        with mock.patch.object(self.mod, "download", side_effect=dl_pack), mock.patch.object(
+            self.mod, "post_json", side_effect=fake_post
+        ), mock.patch.object(self.mod, "modrinth_copies", return_value={}):
+            self.mod.main()
+
+        marker = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
+        self.assertEqual(marker["missing_files"], ["blocked-a.jar", "blocked-b.jar"])
+        self.assertEqual(
+            marker["missing_file_details"],
+            [
+                {
+                    "file": "blocked-a.jar",
+                    "project_id": 101,
+                    "file_id": 202,
+                    "url": "https://www.curseforge.com/minecraft/mc-mods/blocked-a/files/202",
+                    "sha1": "a" * 40,
+                    "fingerprint": 3123456789,
+                },
+                {
+                    "file": "blocked-b.jar",
+                    "project_id": 303,
+                    "file_id": 404,
+                    "url": "https://www.curseforge.com/minecraft/mc-mods/blocked-b/files/404",
+                    "sha1": None,
+                    "fingerprint": None,
+                },
+            ],
+        )
+
+    # --------------------------------- v0.2.0: custom uploaded archives
+
+    def test_upload_source_installs_mrpack_and_cleans_up_archive(self):
+        mod_bytes = b"uploaded-mrpack-mod"
+        mod_sha1 = hashlib.sha1(mod_bytes).hexdigest()
+        pack_bytes = self._make_mrpack_bytes(mod_bytes, mod_sha1, override_files={"config/up.toml": "ok=1"})
+        upload_file = self.root / self.mod.UPLOAD_ARCHIVE
+        upload_file.write_bytes(pack_bytes)
+
+        self.mod.SOURCE = "upload"
+        self.mod.INSTALL_MODE = "replace"
+        self.mod.PACK_URL = ""
+        self.mod.PACK_SHA1 = ""
+        self.mod.PACK_NAME = "My Custom Pack"
+        self.mod.VERSION_NAME = "2.1.0"
+        self.mod.PROJECT_ID = "upload"
+        self.mod.VERSION_ID = "2.1.0"
+
+        def dl_mod(url, destination, hashes=None, **kwargs):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(mod_bytes)
+
+        with mock.patch.object(self.mod, "download", side_effect=dl_mod):
+            self.mod.main()
+
+        self.assertFalse(upload_file.exists())
+        self.assertTrue((self.root / "mods" / "example.jar").is_file())
+        self.assertEqual((self.root / "config" / "up.toml").read_text(encoding="utf-8"), "ok=1")
+        marker = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
+        self.assertEqual(marker["source"], "upload")
+        self.assertEqual(marker["name"], "My Custom Pack")
+        self.assertEqual(marker["version_name"], "2.1.0")
+        self.assertIn("config/up.toml", marker["managed_config_hashes"])
+
+    def test_upload_source_installs_curseforge_zip_and_preserves_post_staging_wipe_safety(self):
+        self.mod.CF_API_KEY = "test-key"
+        existing_world = self.root / "world" / "level.dat"
+        existing_world.parent.mkdir(parents=True)
+        existing_world.write_text("precious-world", encoding="utf-8")
+
+        mod_bytes = b"cf-uploaded-mod"
+        mod_sha1 = hashlib.sha1(mod_bytes).hexdigest()
+        buf = io.BytesIO()
+        manifest = {
+            "name": "Custom CF Pack",
+            "version": "3.0.0",
+            "minecraft": {"version": "1.21.1", "modLoaders": []},
+            "files": [{"projectID": 55, "fileID": 66, "required": True}],
+        }
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            zf.writestr("overrides/config/cf.toml", "cf=true")
+        upload_file = self.root / self.mod.UPLOAD_ARCHIVE
+        upload_file.write_bytes(buf.getvalue())
+
+        def fake_post(url, data, headers=None, **kwargs):
+            if url.endswith("/v1/mods/files"):
+                return {
+                    "data": [
+                        {
+                            "id": 66,
+                            "fileName": "cfmod.jar",
+                            "downloadUrl": "https://edge.forgecdn.net/files/55/66/cfmod.jar",
+                            "hashes": [{"algo": 1, "value": mod_sha1}],
+                            "gameVersions": ["1.21.1"],
+                        }
+                    ]
+                }
+            if url.endswith("/v1/mods"):
+                return {"data": [{"id": 55, "name": "CFMod", "slug": "cfmod", "classId": self.mod.CF_CLASS_MODS}]}
+            raise AssertionError(f"unexpected POST {url}")
+
+        self.mod.SOURCE = "upload"
+        self.mod.INSTALL_MODE = "wipe"
+        self.mod.PACK_URL = ""
+        self.mod.PACK_SHA1 = ""
+        self.mod.PACK_NAME = "Modpack"
+        self.mod.VERSION_NAME = ""
+        self.mod.PROJECT_ID = ""
+        self.mod.VERSION_ID = ""
+
+        # Case 1: staging download fails -> wipe must NOT have happened!
+        with mock.patch.object(self.mod, "post_json", side_effect=fake_post), mock.patch.object(
+            self.mod, "download", side_effect=self.mod.InstallError("network error")
+        ):
+            with self.assertRaises(self.mod.InstallError):
+                self.mod.main()
+        self.assertTrue(existing_world.exists())
+        self.assertEqual(existing_world.read_text(encoding="utf-8"), "precious-world")
+        self.assertTrue(upload_file.exists())
+
+        # Case 2: staging succeeds -> wipe runs, upload archive removed, pack installed!
+        def dl_mod(url, destination, hashes=None, **kwargs):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(mod_bytes)
+
+        with mock.patch.object(self.mod, "post_json", side_effect=fake_post), mock.patch.object(
+            self.mod, "download", side_effect=dl_mod
+        ):
+            self.mod.main()
+
+        self.assertFalse(existing_world.exists())
+        self.assertFalse(upload_file.exists())
+        self.assertTrue((self.root / "mods" / "cfmod.jar").is_file())
+        self.assertEqual((self.root / "config" / "cf.toml").read_text(encoding="utf-8"), "cf=true")
+        marker = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
+        self.assertEqual(marker["source"], "upload")
+        self.assertEqual(marker["name"], "Custom CF Pack")
+        self.assertEqual(marker["version_name"], "3.0.0")
+
+    def test_upload_source_rejects_symlink_and_invalid_archive(self):
+        # Symlinked upload archive rejected
+        outside_zip = self.outside / "evil.zip"
+        outside_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        (self.root / self.mod.UPLOAD_ARCHIVE).symlink_to(outside_zip)
+        self.mod.SOURCE = "upload"
+        with self.assertRaises(self.mod.InstallError):
+            self.mod.main()
+
+        # Unknown zip archive rejected
+        (self.root / self.mod.UPLOAD_ARCHIVE).unlink()
+        with zipfile.ZipFile(self.root / self.mod.UPLOAD_ARCHIVE, "w") as zf:
+            zf.writestr("random.txt", "hello")
+        with self.assertRaises(self.mod.InstallError):
+            self.mod.main()
+
 
 if __name__ == "__main__":
     unittest.main()

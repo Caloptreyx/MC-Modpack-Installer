@@ -41,6 +41,9 @@ ROOT = Path(os.environ.get("MPI_ROOT", "/mnt/server"))
 TMP = ROOT / ".modpack-installer-tmp"
 MARKER = ROOT / ".modpack-installer.json"
 MISSING_FILE = ROOT / "MODPACK-MISSING-FILES.txt"
+UPLOAD_ARCHIVE = ".modpack-installer-upload.zip"
+CONFIG_DIRS = ("config", "defaultconfigs")
+MODPACK_NEW_SUFFIX = ".modpack-new"
 
 SOURCE = os.environ.get("MPI_SOURCE", "")
 PACK_URL = os.environ.get("MPI_PACK_URL", "")
@@ -859,12 +862,22 @@ def parse_curseforge(archive):
         if not url:
             slug = mod.get("slug") or entry["projectID"]
             section = "data-packs" if class_id == CF_CLASS_DATAPACKS else "mc-mods"
+            raw_fp = file.get("fileFingerprint")
+            fingerprint = (
+                raw_fp
+                if isinstance(raw_fp, int) and not isinstance(raw_fp, bool) and raw_fp >= 0
+                else None
+            )
             missing.append(
                 {
                     "name": mod_name,
                     "file": filename,
+                    "project_id": int(entry["projectID"]),
+                    "file_id": int(entry["fileID"]),
                     "target": str(target[1] if isinstance(target, tuple) else target),
                     "url": f"https://www.curseforge.com/minecraft/{section}/{slug}/files/{entry['fileID']}",
+                    "sha1": sha1 or None,
+                    "fingerprint": fingerprint,
                 }
             )
             continue
@@ -891,6 +904,16 @@ def parse_curseforge(archive):
         "client_skipped": skipped,
         "overrides": overrides_list,
     }
+
+
+def parse_uploaded_archive(archive):
+    """Auto-detects and parses an uploaded Modrinth (.mrpack) or CurseForge (.zip) archive."""
+    names = set(archive.namelist())
+    if "modrinth.index.json" in names:
+        return parse_modrinth(archive)
+    if "manifest.json" in names:
+        return parse_curseforge(archive)
+    raise InstallError("uploaded archive is neither a Modrinth (.mrpack) nor a CurseForge (.zip) modpack")
 
 
 # ------------------------------------------------------------------- staging
@@ -987,8 +1010,52 @@ def should_skip_target(rel, protected, decided):
     return False
 
 
-def move_staged(protected_decided=None):
-    """Moves staged pack files into ROOT, enforcing PROTECTED, CLIENT_OVERRIDES, and safe_dest().
+def is_config_path(rel):
+    """Returns True if `rel` is a file placed under `config/` or `defaultconfigs/`."""
+    return bool(rel.parts) and rel.parts[0] in CONFIG_DIRS
+
+
+def modpack_new_rel(rel):
+    """Returns `<rel>.modpack-new` for writing a new pack's config beside a user-edited one."""
+    return rel.with_name(rel.name + MODPACK_NEW_SUFFIX)
+
+
+def detect_user_edited_configs(previous):
+    """Hashes previously managed configs on disk and returns (edited_paths, valid_previous_hashes)."""
+    edited = set()
+    valid_hashes = {}
+    if not isinstance(previous, dict):
+        return edited, valid_hashes
+    raw_hashes = previous.get("managed_config_hashes")
+    if not isinstance(raw_hashes, dict):
+        return edited, valid_hashes
+    for rel_str, expected_sha256 in raw_hashes.items():
+        if not isinstance(expected_sha256, str) or not expected_sha256.strip():
+            continue
+        rel = safe_relative(str(rel_str))
+        if rel is None or not is_config_path(rel):
+            continue
+        norm_rel = rel.as_posix()
+        norm_hash = expected_sha256.strip().lower()
+        valid_hashes[norm_rel] = norm_hash
+        try:
+            disk = safe_dest(rel)
+        except InstallError:
+            continue
+        if disk.is_file():
+            actual = file_hash(disk, "sha256").lower()
+            if actual != norm_hash:
+                edited.add(norm_rel)
+    return edited, valid_hashes
+
+
+def move_staged(
+    protected_decided=None,
+    user_edited_configs=None,
+    config_hashes=None,
+    preserved_configs=None,
+):
+    """Moves staged pack files into ROOT, enforcing PROTECTED, CLIENT_OVERRIDES, config preservation, and safe_dest().
 
     Returns the list of POSIX relative paths of datapacks placed under <level>/datapacks/.
     """
@@ -997,6 +1064,7 @@ def move_staged(protected_decided=None):
         return []
     decided = {} if protected_decided is None else protected_decided
     protected = protected_names()
+    edited = user_edited_configs or set()
     datapacks_placed = []
 
     datapacks = staged_root / "@datapacks"
@@ -1024,14 +1092,37 @@ def move_staged(protected_decided=None):
         if should_skip_target(rel, protected, decided):
             remove_path(path)
             continue
+        rel_str = rel.as_posix()
+        if is_config_path(rel) and rel_str in edited:
+            new_rel = modpack_new_rel(rel)
+            destination = safe_dest(new_rel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            remove_path(destination)
+            shutil.move(str(path), str(destination))
+            log(f"keeping user-edited config {rel_str}; new pack default saved to {new_rel.as_posix()}")
+            if preserved_configs is not None:
+                preserved_configs.add(rel_str)
+            if config_hashes is not None:
+                config_hashes[rel_str] = file_hash(destination, "sha256")
+            continue
         destination = safe_dest(rel)
         destination.parent.mkdir(parents=True, exist_ok=True)
         remove_path(destination)
         shutil.move(str(path), str(destination))
+        if is_config_path(rel) and config_hashes is not None:
+            config_hashes[rel_str] = file_hash(destination, "sha256")
     return datapacks_placed
 
 
-def apply_overrides(archive, prefixes, placed=None, protected_decided=None):
+def apply_overrides(
+    archive,
+    prefixes,
+    placed=None,
+    protected_decided=None,
+    user_edited_configs=None,
+    config_hashes=None,
+    preserved_configs=None,
+):
     """Extracts the override folders of the pack. Returns the top-level names it wrote.
 
     Every written path (POSIX, relative to the server root) is added to `placed` when given.
@@ -1039,6 +1130,7 @@ def apply_overrides(archive, prefixes, placed=None, protected_decided=None):
     written = set()
     decided = {} if protected_decided is None else protected_decided
     protected = protected_names()
+    edited = user_edited_configs or set()
     budget = {"files": 0, "bytes": 0}
 
     for prefix in prefixes:
@@ -1066,11 +1158,25 @@ def apply_overrides(archive, prefixes, placed=None, protected_decided=None):
                 raise InstallError(f"modpack override has an unsafe path: {info.filename!r}")
             if should_skip_target(rel, protected, decided):
                 continue
+            rel_str = rel.as_posix()
+            if is_config_path(rel) and rel_str in edited:
+                new_rel = modpack_new_rel(rel)
+                destination = safe_dest(new_rel)
+                extract_member_limited(archive, info, destination, budget)
+                log(f"keeping user-edited config {rel_str}; new pack default saved to {new_rel.as_posix()}")
+                written.add(rel.parts[0])
+                if preserved_configs is not None:
+                    preserved_configs.add(rel_str)
+                if config_hashes is not None:
+                    config_hashes[rel_str] = file_hash(destination, "sha256")
+                continue
             destination = safe_dest(rel)
             extract_member_limited(archive, info, destination, budget)
             written.add(rel.parts[0])
             if placed is not None:
-                placed.add(rel.as_posix())
+                placed.add(rel_str)
+            if is_config_path(rel) and config_hashes is not None:
+                config_hashes[rel_str] = file_hash(destination, "sha256")
     return sorted(written)
 
 
@@ -1687,13 +1793,14 @@ def write_missing_file(missing):
 
 def main():
     validate_server_jarfile(SERVER_JARFILE)
-    if SOURCE not in ("modrinth", "curseforge"):
+    if SOURCE not in ("modrinth", "curseforge", "upload"):
         raise InstallError(f"unknown modpack source {SOURCE!r}")
     if INSTALL_MODE not in ("replace", "wipe"):
         raise InstallError(f"unknown install mode {INSTALL_MODE!r}")
-    allowed = MRPACK_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
-    if not host_allowed(PACK_URL, allowed):
-        raise InstallError(f"modpack download host is not allowed: {host_of(PACK_URL)}")
+    if SOURCE != "upload":
+        allowed = MRPACK_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
+        if not host_allowed(PACK_URL, allowed):
+            raise InstallError(f"modpack download host is not allowed: {host_of(PACK_URL)}")
 
     log(
         f"installing {PACK_NAME} {VERSION_NAME} from {SOURCE} "
@@ -1704,20 +1811,37 @@ def main():
     remove_path(TMP)
     TMP.mkdir(parents=True)
 
-    # Phase 1: Download & stage everything into TMP before touching existing server files.
-    progress(2, "Downloading modpack")
+    # Phase 1: Acquire & stage everything into TMP before touching existing server files.
     pack_path = TMP / "pack.zip"
-    pack_allowed = MRPACK_DOWNLOAD_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
-    download(
-        PACK_URL,
-        pack_path,
-        {"sha1": PACK_SHA1} if PACK_SHA1 else None,
-        allowed_hosts=pack_allowed,
-    )
+    if SOURCE == "upload":
+        progress(2, "Reading uploaded modpack")
+        upload_src = safe_dest(UPLOAD_ARCHIVE)
+        if not upload_src.is_file():
+            raise InstallError(f"uploaded modpack archive {UPLOAD_ARCHIVE} not found")
+        shutil.copyfile(upload_src, pack_path)
+    else:
+        progress(2, "Downloading modpack")
+        pack_allowed = MRPACK_DOWNLOAD_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
+        download(
+            PACK_URL,
+            pack_path,
+            {"sha1": PACK_SHA1} if PACK_SHA1 else None,
+            allowed_hosts=pack_allowed,
+        )
+
+    user_edited_configs = set()
+    prev_config_hashes = {}
+    config_hashes = {}
+    preserved_configs = set()
 
     with zipfile.ZipFile(pack_path) as archive:
         progress(6, "Reading modpack")
-        pack = parse_modrinth(archive) if SOURCE == "modrinth" else parse_curseforge(archive)
+        if SOURCE == "upload":
+            pack = parse_uploaded_archive(archive)
+        elif SOURCE == "modrinth":
+            pack = parse_modrinth(archive)
+        else:
+            pack = parse_curseforge(archive)
         loader = pack["loader"]
         log(
             f"pack targets Minecraft {pack['minecraft'] or 'unknown'}"
@@ -1740,6 +1864,7 @@ def main():
             wipe_server_root()
         else:
             progress(76, "Replacing previous installation")
+            user_edited_configs, prev_config_hashes = detect_user_edited_configs(previous)
             # Invalidate the old marker before mutating files so an interrupted swap
             # never leaves a broken server claiming the previous modpack is still intact.
             marker_dest = safe_dest(MARKER.name, allow_leaf_symlink=True)
@@ -1749,11 +1874,32 @@ def main():
             remove_previous_install(previous)
 
         protected_decided = {}
-        datapacks_placed = move_staged(protected_decided)
+        datapacks_placed = move_staged(
+            protected_decided,
+            user_edited_configs=user_edited_configs,
+            config_hashes=config_hashes,
+            preserved_configs=preserved_configs,
+        )
 
         progress(80, "Applying overrides")
         override_paths = set()
-        managed = apply_overrides(archive, pack["overrides"], override_paths, protected_decided)
+        managed = apply_overrides(
+            archive,
+            pack["overrides"],
+            override_paths,
+            protected_decided,
+            user_edited_configs=user_edited_configs,
+            config_hashes=config_hashes,
+            preserved_configs=preserved_configs,
+        )
+
+    for rel_str in user_edited_configs:
+        if rel_str not in config_hashes and rel_str in prev_config_hashes:
+            try:
+                if safe_dest(rel_str).is_file():
+                    config_hashes[rel_str] = prev_config_hashes[rel_str]
+            except InstallError:
+                pass
 
     if loader_plan:
         progress(84, f"Installing {loader_plan['loader']}")
@@ -1766,11 +1912,16 @@ def main():
         atomic_write_text("eula.txt", "eula=true\n")
 
     write_missing_file(pack["missing"])
+    pack_display_name = (
+        PACK_NAME
+        if (PACK_NAME and (SOURCE != "upload" or PACK_NAME != "Modpack"))
+        else (pack["name"] or "Uploaded Modpack")
+    )
     marker = {
         "source": SOURCE,
-        "project_id": PROJECT_ID,
-        "version_id": VERSION_ID,
-        "name": PACK_NAME,
+        "project_id": PROJECT_ID or ("upload" if SOURCE == "upload" else ""),
+        "version_id": VERSION_ID or (pack["version"] if SOURCE == "upload" else ""),
+        "name": pack_display_name,
         "version_name": VERSION_NAME or pack["version"],
         "icon_url": ICON_URL or None,
         "minecraft_version": pack["minecraft"] or None,
@@ -1781,15 +1932,31 @@ def main():
         "datapacks": sorted(datapacks_placed),
         "removed_client_mods": removed,
         "missing_files": [item["file"] for item in pack["missing"]],
+        "missing_file_details": [
+            {
+                "file": item["file"],
+                "project_id": item["project_id"],
+                "file_id": item["file_id"],
+                "url": item["url"],
+                "sha1": item["sha1"],
+                "fingerprint": item["fingerprint"],
+            }
+            for item in pack["missing"]
+        ],
+        "managed_config_hashes": dict(sorted(config_hashes.items())),
+        "preserved_configs": sorted(preserved_configs),
         "files": tracked_mod_files(pack["files"], override_paths),
     }
     atomic_write_text(MARKER.name, json.dumps(marker, indent=2) + "\n")
+
+    if SOURCE == "upload":
+        remove_path(safe_dest(UPLOAD_ARCHIVE, allow_leaf_symlink=True))
 
     remove_path(TMP)
     progress(100, "Done")
     if pack["missing"]:
         log(f"WARNING: {len(pack['missing'])} file(s) must be downloaded manually, see {MISSING_FILE.name}")
-    log(f"installed {PACK_NAME} {marker['version_name']} ({len(pack['files'])} files)")
+    log(f"installed {marker['name']} {marker['version_name']} ({len(pack['files'])} files)")
 
 
 if __name__ == "__main__":
