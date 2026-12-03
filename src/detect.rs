@@ -1,7 +1,7 @@
 //! Detects the mod loader, Minecraft version and installed modpack of a server
 //! from its files (through Wings) and its egg.
 
-use crate::providers::{Loader, Provider, compare_game_versions, is_release_version};
+use crate::providers::{Loader, ModpackSource, compare_game_versions, is_release_version};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
@@ -38,10 +38,22 @@ pub struct Detection {
     pub source: Option<DetectionSource>,
 }
 
+#[derive(ToSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MissingFileDetail {
+    pub file: String,
+    pub project_id: u64,
+    pub file_id: u64,
+    pub url: String,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default)]
+    pub fingerprint: Option<u64>,
+}
+
 #[derive(ToSchema, Serialize, Deserialize, Clone)]
 pub struct InstalledModpack {
     #[serde(rename = "source")]
-    pub provider: Provider,
+    pub provider: ModpackSource,
     pub project_id: String,
     pub version_id: String,
     pub name: String,
@@ -56,6 +68,10 @@ pub struct InstalledModpack {
     pub removed_client_mods: Vec<String>,
     #[serde(default)]
     pub missing_files: Vec<String>,
+    #[serde(default)]
+    pub missing_file_details: Vec<MissingFileDetail>,
+    #[serde(default)]
+    pub preserved_configs: Vec<String>,
 }
 
 /// The marker of MC Version Chooser (gg.ir77.mcversionchooser), read for interoperability.
@@ -583,8 +599,31 @@ mod tests {
             "managed":["mods"],"removed_client_mods":["a.jar"],"missing_files":[]}"#,
         )
         .unwrap();
-        assert_eq!(marker.provider, Provider::Modrinth);
+        assert_eq!(marker.provider, ModpackSource::Modrinth);
         assert_eq!(marker.loader, Some(Loader::Fabric));
         assert_eq!(marker.removed_client_mods, ["a.jar"]);
+        assert!(marker.missing_file_details.is_empty());
+        assert!(marker.preserved_configs.is_empty());
+    }
+
+    #[test]
+    fn installed_marker_parses_v020_fields_and_upload_source() {
+        let marker: InstalledModpack = serde_json::from_str(
+            r#"{"source":"upload","project_id":"upload","version_id":"1.0.0","name":"Custom Pack",
+            "version_name":"1.0.0","icon_url":null,"minecraft_version":"1.21.1","loader":"neoforge",
+            "loader_version":"21.1.77","installed_at":"2026-12-03T00:00:00+00:00",
+            "managed":["mods","config"],"removed_client_mods":[],"missing_files":["a.jar"],
+            "missing_file_details":[{"file":"a.jar","project_id":123,"file_id":456,
+            "url":"https://www.curseforge.com/minecraft/mc-mods/a/files/456",
+            "sha1":"0123456789abcdef0123456789abcdef01234567","fingerprint":3000000000}],
+            "preserved_configs":["config/foo.toml"]}"#,
+        )
+        .unwrap();
+        assert_eq!(marker.provider, ModpackSource::Upload);
+        assert_eq!(marker.loader, Some(Loader::Neoforge));
+        assert_eq!(marker.preserved_configs, ["config/foo.toml"]);
+        assert_eq!(marker.missing_file_details.len(), 1);
+        assert_eq!(marker.missing_file_details[0].project_id, 123);
+        assert_eq!(marker.missing_file_details[0].fingerprint, Some(3000000000));
     }
 }

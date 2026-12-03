@@ -101,6 +101,42 @@ impl Provider {
     }
 }
 
+/// Origin of an installed or requested modpack: a remote platform or a custom uploaded archive.
+#[derive(ToSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ModpackSource {
+    Modrinth,
+    Curseforge,
+    Upload,
+}
+
+impl ModpackSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Modrinth => "modrinth",
+            Self::Curseforge => "curseforge",
+            Self::Upload => "upload",
+        }
+    }
+
+    pub fn as_provider(self) -> Option<Provider> {
+        match self {
+            Self::Modrinth => Some(Provider::Modrinth),
+            Self::Curseforge => Some(Provider::Curseforge),
+            Self::Upload => None,
+        }
+    }
+}
+
+impl From<Provider> for ModpackSource {
+    fn from(provider: Provider) -> Self {
+        match provider {
+            Provider::Modrinth => Self::Modrinth,
+            Provider::Curseforge => Self::Curseforge,
+        }
+    }
+}
+
 /// Resolves which platform clients are usable with the current settings.
 pub enum Client {
     Modrinth,

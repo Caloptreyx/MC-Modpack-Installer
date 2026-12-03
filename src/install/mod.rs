@@ -10,6 +10,9 @@ use wings_api::InstallationScript;
 const INSTALLER: &str = include_str!("install.py");
 const HEREDOC_DELIMITER: &str = "MPI_INSTALLER_PY_EOF";
 
+/// Fixed filename inside the server root for custom uploaded modpack archives.
+pub const UPLOAD_ARCHIVE: &str = ".modpack-installer-upload.zip";
+
 #[derive(ToSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum InstallMode {
@@ -19,11 +22,21 @@ pub enum InstallMode {
     Wipe,
 }
 
+pub enum ScriptSource<'a> {
+    Platform {
+        provider: Provider,
+        project: &'a ModpackDetails,
+        version_id: &'a str,
+        pack: &'a PackFile,
+    },
+    Upload {
+        pack_name: &'a str,
+        version_name: &'a str,
+    },
+}
+
 pub struct ScriptOptions<'a> {
-    pub provider: Provider,
-    pub project: &'a ModpackDetails,
-    pub version_id: &'a str,
-    pub pack: &'a PackFile,
+    pub source: ScriptSource<'a>,
     pub mode: InstallMode,
     pub accept_eula: bool,
     pub curseforge_key: Option<&'a str>,
@@ -47,14 +60,36 @@ pub fn script(options: ScriptOptions<'_>) -> InstallationScript {
     };
 
     set("MPI_ROOT", "/mnt/server");
-    set("MPI_SOURCE", options.provider.as_str());
-    set("MPI_PACK_URL", &options.pack.url);
-    set("MPI_PACK_SHA1", options.pack.sha1.as_deref().unwrap_or_default());
-    set("MPI_PROJECT_ID", &options.project.id);
-    set("MPI_VERSION_ID", options.version_id);
-    set("MPI_PACK_NAME", &options.project.name);
-    set("MPI_VERSION_NAME", &options.pack.version_name);
-    set("MPI_ICON_URL", options.project.icon_url.as_deref().unwrap_or_default());
+    match options.source {
+        ScriptSource::Platform {
+            provider,
+            project,
+            version_id,
+            pack,
+        } => {
+            set("MPI_SOURCE", provider.as_str());
+            set("MPI_PACK_URL", &pack.url);
+            set("MPI_PACK_SHA1", pack.sha1.as_deref().unwrap_or_default());
+            set("MPI_PROJECT_ID", &project.id);
+            set("MPI_VERSION_ID", version_id);
+            set("MPI_PACK_NAME", &project.name);
+            set("MPI_VERSION_NAME", &pack.version_name);
+            set("MPI_ICON_URL", project.icon_url.as_deref().unwrap_or_default());
+        }
+        ScriptSource::Upload {
+            pack_name,
+            version_name,
+        } => {
+            set("MPI_SOURCE", "upload");
+            set("MPI_PACK_URL", "");
+            set("MPI_PACK_SHA1", "");
+            set("MPI_PROJECT_ID", "upload");
+            set("MPI_VERSION_ID", version_name);
+            set("MPI_PACK_NAME", pack_name);
+            set("MPI_VERSION_NAME", version_name);
+            set("MPI_ICON_URL", "");
+        }
+    }
     set(
         "MPI_INSTALL_MODE",
         match options.mode {
@@ -140,5 +175,40 @@ mod tests {
         assert_eq!(java_version_of("eclipse-temurin:17-jre"), Some(17));
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:java_25"), Some(25));
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:debian"), None);
+    }
+
+    #[test]
+    fn upload_script_sets_upload_source_and_optional_curseforge_key() {
+        let generated = script(ScriptOptions {
+            source: ScriptSource::Upload {
+                pack_name: "Private Pack",
+                version_name: "1.4.2",
+            },
+            mode: InstallMode::Replace,
+            accept_eula: true,
+            curseforge_key: Some("cf-secret"),
+            excluded_mods: &["oculus".into()],
+            image: "python:3.13-slim",
+        });
+        assert_eq!(
+            generated.environment.get("MPI_SOURCE"),
+            Some(&serde_json::Value::String("upload".into()))
+        );
+        assert_eq!(
+            generated.environment.get("MPI_PACK_NAME"),
+            Some(&serde_json::Value::String("Private Pack".into()))
+        );
+        assert_eq!(
+            generated.environment.get("MPI_VERSION_NAME"),
+            Some(&serde_json::Value::String("1.4.2".into()))
+        );
+        assert_eq!(
+            generated.environment.get("MPI_CF_API_KEY"),
+            Some(&serde_json::Value::String("cf-secret".into()))
+        );
+        assert_eq!(
+            generated.environment.get("MPI_ACCEPT_EULA"),
+            Some(&serde_json::Value::String("1".into()))
+        );
     }
 }

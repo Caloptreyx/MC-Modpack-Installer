@@ -12,6 +12,8 @@ pub struct AdminSettings {
     allow_clean_install: bool,
     installer_image: String,
     excluded_mods: Vec<String>,
+    blocked_projects: Vec<String>,
+    recommended_projects: Vec<String>,
 }
 
 impl From<&crate::settings::ExtensionSettingsData> for AdminSettings {
@@ -26,6 +28,8 @@ impl From<&crate::settings::ExtensionSettingsData> for AdminSettings {
             allow_clean_install: settings.allow_clean_install,
             installer_image: settings.installer_image.clone(),
             excluded_mods: settings.excluded_mods.clone(),
+            blocked_projects: settings.blocked_projects.clone(),
+            recommended_projects: settings.recommended_projects.clone(),
         }
     }
 }
@@ -95,6 +99,12 @@ mod put {
         installer_image: String,
         #[garde(length(max = 200), inner(length(chars, min = 1, max = 128)))]
         excluded_mods: Vec<String>,
+        #[serde(default)]
+        #[garde(length(max = 200), inner(length(chars, min = 1, max = 128)))]
+        blocked_projects: Vec<String>,
+        #[serde(default)]
+        #[garde(length(max = 200), inner(length(chars, min = 1, max = 128)))]
+        recommended_projects: Vec<String>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -150,6 +160,31 @@ mod put {
             None => None,
         };
 
+        let blocked_projects = match crate::settings::normalize_project_refs(
+            data.blocked_projects.iter().map(String::as_str),
+        ) {
+            Ok(list) => list,
+            Err(invalid) => {
+                return ApiResponse::error(format!(
+                    "invalid blocked modpack entry '{invalid}': expected modrinth:<id-or-slug> or curseforge:<id>"
+                ))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+            }
+        };
+        let recommended_projects = match crate::settings::normalize_project_refs(
+            data.recommended_projects.iter().map(String::as_str),
+        ) {
+            Ok(list) => list,
+            Err(invalid) => {
+                return ApiResponse::error(format!(
+                    "invalid recommended modpack entry '{invalid}': expected modrinth:<id-or-slug> or curseforge:<id>"
+                ))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+            }
+        };
+
         let key_changed = new_api_key.is_some();
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
@@ -166,6 +201,8 @@ mod put {
             .map(|entry| entry.trim().to_string())
             .filter(|entry| !entry.is_empty())
             .collect();
+        extension.blocked_projects = blocked_projects;
+        extension.recommended_projects = recommended_projects;
         let response = AdminSettings::from(&*extension);
         settings.save().await?;
 
@@ -179,6 +216,8 @@ mod put {
                     "allow_clean_install": response.allow_clean_install,
                     "installer_image": response.installer_image,
                     "excluded_mods": response.excluded_mods,
+                    "blocked_projects": response.blocked_projects,
+                    "recommended_projects": response.recommended_projects,
                 }),
             )
             .await;

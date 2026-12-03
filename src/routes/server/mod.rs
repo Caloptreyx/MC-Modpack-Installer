@@ -5,6 +5,7 @@ mod filters;
 mod install;
 mod projects;
 mod search;
+mod verify;
 
 mod get {
     use crate::{
@@ -42,6 +43,8 @@ mod get {
         current_image: String,
         /// Whether the user may switch the docker image while installing.
         can_change_image: bool,
+        blocked_projects: Vec<String>,
+        recommended_projects: Vec<String>,
     }
 
     #[utoipa::path(get, path = "/", responses(
@@ -92,6 +95,8 @@ mod get {
             docker_images: crate::install::docker_images(server.egg.docker_images.iter()),
             current_image: server.image.to_string(),
             can_change_image,
+            blocked_projects: settings.blocked_projects,
+            recommended_projects: settings.recommended_projects,
         })
         .ok()
     }
@@ -104,5 +109,6 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
         .nest("/filters", filters::router(state))
         .nest("/projects", projects::router(state))
         .nest("/install", install::router(state))
+        .nest("/verify-upload", verify::router(state))
         .with_state(state.clone())
 }
