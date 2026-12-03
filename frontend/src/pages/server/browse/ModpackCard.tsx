@@ -1,4 +1,4 @@
-import { faClock, faDownload, faHeart, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
+import { faBan, faClock, faDownload, faHeart, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Group, Stack } from '@mantine/core';
 import Button from '@/elements/buttons/Button.tsx';
@@ -20,11 +20,12 @@ import { useExtTranslations } from '../../../translations.ts';
 interface Props {
   modpack: ModpackSummary;
   installed: boolean;
+  blocked?: boolean;
   onOpen: () => void;
   onInstall: () => void;
 }
 
-export default function ModpackCard({ modpack, installed, onOpen, onInstall }: Props) {
+export default function ModpackCard({ modpack, installed, blocked = false, onOpen, onInstall }: Props) {
   const { t: tExt } = useExtTranslations();
   const { server } = useServerStore();
   const serverBusy = isServerBusy(server.status);
@@ -72,6 +73,13 @@ export default function ModpackCard({ modpack, installed, onOpen, onInstall }: P
                 {category}
               </Badge>
             ))}
+            {blocked && (
+              <Tooltip label={tExt('pages.server.modpacks.card.blockedHint', {})}>
+                <Badge color='red' variant='filled' size='sm' leftSection={<FontAwesomeIcon icon={faBan} />}>
+                  {tExt('pages.server.modpacks.card.blocked', {})}
+                </Badge>
+              </Tooltip>
+            )}
             {modpack.clientOnly && (
               <Tooltip label={tExt('pages.server.modpacks.card.clientOnlyHint', {})}>
                 <Badge
@@ -109,13 +117,17 @@ export default function ModpackCard({ modpack, installed, onOpen, onInstall }: P
           </Group>
           <ServerCan action={['modpacks.install', 'settings.install']}>
             <ConditionalTooltip
-              enabled={serverBusy}
-              label={tExt('pages.server.modpacks.install.warnings.serverBusy', {})}
+              enabled={serverBusy || blocked}
+              label={
+                blocked
+                  ? tExt('pages.server.modpacks.card.blockedHint', {})
+                  : tExt('pages.server.modpacks.install.warnings.serverBusy', {})
+              }
             >
               <Button
                 size='xs'
                 variant='light'
-                disabled={serverBusy}
+                disabled={serverBusy || blocked}
                 leftSection={<FontAwesomeIcon icon={faDownload} />}
                 onClick={(event) => {
                   event.stopPropagation();

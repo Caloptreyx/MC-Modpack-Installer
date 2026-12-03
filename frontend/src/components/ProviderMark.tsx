@@ -1,14 +1,15 @@
 import { Group } from '@mantine/core';
-import type { Provider } from '../lib/schemas.ts';
+import type { ModpackSource } from '../lib/schemas.ts';
 import { useExtTranslations } from '../translations.ts';
 
-export const providerColors: Record<Provider, string> = {
+export const providerColors: Record<ModpackSource, string> = {
   modrinth: '#1bd96a',
   curseforge: '#f16436',
+  upload: '#8b5cf6',
 };
 
 /** A dot in the platform's brand color. */
-export function ProviderDot({ provider }: { provider: Provider }) {
+export function ProviderDot({ provider }: { provider: ModpackSource }) {
   return (
     <span
       style={{
@@ -23,7 +24,7 @@ export function ProviderDot({ provider }: { provider: Provider }) {
 }
 
 /** The platform name with its brand color as a dot. */
-export default function ProviderMark({ provider }: { provider: Provider }) {
+export default function ProviderMark({ provider }: { provider: ModpackSource }) {
   const { t: tExt } = useExtTranslations();
 
   return (

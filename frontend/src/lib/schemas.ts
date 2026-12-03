@@ -1,18 +1,22 @@
 import { z } from 'zod';
 
 export const providerSchema = z.enum(['modrinth', 'curseforge']);
+export const modpackSourceSchema = z.enum(['modrinth', 'curseforge', 'upload']);
 export const loaderSchema = z.enum(['fabric', 'forge', 'neoforge', 'quilt']);
 export const releaseTypeSchema = z.enum(['release', 'beta', 'alpha']);
 export const sortModeSchema = z.enum(['relevance', 'downloads', 'follows', 'newest', 'updated']);
 export const textFormatSchema = z.enum(['markdown', 'html']);
 export const installModeSchema = z.enum(['replace', 'wipe']);
+export const verifyAlgorithmSchema = z.enum(['sha1', 'sha256', 'sha512', 'curseforge']);
 
 export type Provider = z.infer<typeof providerSchema>;
+export type ModpackSource = z.infer<typeof modpackSourceSchema>;
 export type Loader = z.infer<typeof loaderSchema>;
 export type ReleaseType = z.infer<typeof releaseTypeSchema>;
 export type SortMode = z.infer<typeof sortModeSchema>;
 export type InstallMode = z.infer<typeof installModeSchema>;
 export type TextFormat = z.infer<typeof textFormatSchema>;
+export type VerifyAlgorithm = z.infer<typeof verifyAlgorithmSchema>;
 
 export const modpackSummarySchema = z.object({
   provider: providerSchema,
@@ -103,8 +107,19 @@ export const filtersSchema = z.object({
 
 export type Filters = z.infer<typeof filtersSchema>;
 
+export const missingFileDetailSchema = z.object({
+  file: z.string(),
+  projectId: z.number(),
+  fileId: z.number(),
+  url: z.string(),
+  sha1: z.string().nullable().default(null),
+  fingerprint: z.number().nullable().default(null),
+});
+
+export type MissingFileDetail = z.infer<typeof missingFileDetailSchema>;
+
 export const installedModpackSchema = z.object({
-  source: providerSchema,
+  source: modpackSourceSchema,
   projectId: z.string(),
   versionId: z.string(),
   name: z.string(),
@@ -116,6 +131,8 @@ export const installedModpackSchema = z.object({
   installedAt: z.coerce.date().nullable(),
   removedClientMods: z.array(z.string()),
   missingFiles: z.array(z.string()),
+  missingFileDetails: z.array(missingFileDetailSchema).default([]),
+  preservedConfigs: z.array(z.string()).default([]),
 });
 
 export type InstalledModpack = z.infer<typeof installedModpackSchema>;
@@ -143,6 +160,8 @@ export const overviewSchema = z.object({
   dockerImages: z.array(dockerImageSchema),
   currentImage: z.string(),
   canChangeImage: z.boolean(),
+  blockedProjects: z.array(z.string()).default([]),
+  recommendedProjects: z.array(z.string()).default([]),
 });
 
 export type Overview = z.infer<typeof overviewSchema>;
@@ -154,6 +173,8 @@ export const adminSettingsSchema = z.object({
   allowCleanInstall: z.boolean(),
   installerImage: z.string(),
   excludedMods: z.array(z.string()),
+  blockedProjects: z.array(z.string()).default([]),
+  recommendedProjects: z.array(z.string()).default([]),
 });
 
 export type AdminSettings = z.infer<typeof adminSettingsSchema>;
@@ -165,6 +186,8 @@ export const updateAdminSettingsSchema = z.object({
   allowCleanInstall: z.boolean(),
   installerImage: z.string().min(1).max(255),
   excludedMods: z.array(z.string().min(1).max(128)).max(200),
+  blockedProjects: z.array(z.string().min(1).max(128)).max(200),
+  recommendedProjects: z.array(z.string().min(1).max(128)).max(200),
 });
 
 export type UpdateAdminSettings = z.infer<typeof updateAdminSettingsSchema>;
@@ -179,3 +202,21 @@ export const installModpackSchema = z.object({
 });
 
 export type InstallModpack = z.infer<typeof installModpackSchema>;
+
+export const uploadInstallModpackSchema = z.object({
+  source: z.literal('upload'),
+  packName: z.string().min(1).max(128).optional(),
+  versionName: z.string().min(1).max(64).optional(),
+  mode: installModeSchema,
+  acceptEula: z.boolean(),
+  dockerImage: z.string().optional(),
+});
+
+export type UploadInstallModpack = z.infer<typeof uploadInstallModpackSchema>;
+
+export const verifyUploadResponseSchema = z.object({
+  matches: z.boolean(),
+  sha1: z.string().nullable().default(null),
+});
+
+export type VerifyUploadResponse = z.infer<typeof verifyUploadResponseSchema>;

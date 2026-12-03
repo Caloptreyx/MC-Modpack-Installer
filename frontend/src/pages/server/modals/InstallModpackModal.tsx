@@ -1,14 +1,16 @@
-import { faDownload, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
+import { faBan, faDownload, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Group, SimpleGrid, Stack } from '@mantine/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
+import createBackup from '@/api/server/backups/createBackup.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Checkbox from '@/elements/input/Checkbox.tsx';
 import Select from '@/elements/input/Select.tsx';
+import Switch from '@/elements/input/Switch.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
 import { Modal, ModalFooter } from '@/elements/modals/Modal.tsx';
 import Text from '@/elements/typography/Text.tsx';
@@ -23,13 +25,16 @@ import installModpack from '../../../api/server/installModpack.ts';
 import ModpackIcon from '../../../components/ModpackIcon.tsx';
 import ProviderMark from '../../../components/ProviderMark.tsx';
 import { recommendedImage, requiredJava } from '../../../lib/java.ts';
+import { isProjectBlocked } from '../../../lib/policy.ts';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
+import { getRamWarning } from '../../../lib/ram.ts';
 import { isServerBusy } from '../../../lib/url.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
 export interface InstallTarget {
   provider: Provider;
   projectId: string;
+  slug?: string;
   name: string;
   iconUrl: string | null;
   clientOnly: boolean;
@@ -79,6 +84,8 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
   const queryClient = useQueryClient();
   const { server, updateServer } = useServerStore();
   const canChangeImagePermission = useServerCan('startup.docker-image');
+  const canCreateBackupPermission = useServerCan('backups.create');
+  const canCreateBackup = canCreateBackupPermission && server.featureLimits.backups !== 0;
   // Core permissions modpacks.install doesn't replace. Both modes run the server's install container;
   // keeping worlds also overwrites and deletes files.
   const canWipe = useServerCan('settings.install');
@@ -92,6 +99,8 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
   const [versionId, setVersionId] = useState<string | null>(null);
   const [mode, setMode] = useState<InstallMode>(defaultMode);
   const [acceptEula, setAcceptEula] = useState(false);
+  const [createBackupFirst, setCreateBackupFirst] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
   const [dockerImage, setDockerImage] = useState<string | null>(null);
   const [imageTouched, setImageTouched] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -107,6 +116,8 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
       setVersionId(null);
       setMode(defaultMode);
       setAcceptEula(false);
+      setCreateBackupFirst(false);
+      setCreatingBackup(false);
       setDockerImage(null);
       setImageTouched(false);
       return;
@@ -117,10 +128,15 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
     setVersionId(target.preset?.versionId ?? null);
     setMode(defaultMode);
     setAcceptEula(false);
+    setCreateBackupFirst(false);
+    setCreatingBackup(false);
     setDockerImage(null);
     setImageTouched(false);
   }, [opened, targetKey, defaultMode]);
 
+  const blocked = target
+    ? isProjectBlocked(overview.blockedProjects, target.provider, target.projectId, target.slug)
+    : false;
   const enabled = opened && !!target;
   const versionsKey = target ? modpackQueryKeys.versions(server.uuid, target.provider, target.projectId) : [];
 
@@ -220,6 +236,8 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
     chosenImage?.javaVersion != null &&
     (java === 8 ? chosenImage.javaVersion !== 8 : chosenImage.javaVersion < java);
 
+  const ramWarning = getRamWarning(server.limits.memory, { fileSizeBytes: selectedVersion?.fileSize });
+
   const loaderOptions = useMemo(
     () =>
       (facets.data?.loaders ?? []).map((value) => {
@@ -280,10 +298,28 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
     (filtered.isFetching && !selectedVersion);
 
   const doInstall = async () => {
-    if (!target || !selectedVersion || serverBusy) return;
+    if (!target || !selectedVersion || serverBusy || blocked) return;
 
     setLoading(true);
     try {
+      if (canCreateBackup && createBackupFirst) {
+        setCreatingBackup(true);
+        try {
+          await createBackup(server.uuid, {
+            name: `Before installing ${target.name}`.slice(0, 255),
+            ignoredFiles: [],
+          });
+        } catch (backupError) {
+          addToast(
+            tExt('pages.server.modpacks.install.backupFailed', { error: httpErrorToHuman(backupError) }),
+            'error',
+          );
+          return;
+        } finally {
+          setCreatingBackup(false);
+        }
+      }
+
       await installModpack(server.uuid, {
         provider: target.provider,
         projectId: target.projectId,
@@ -325,6 +361,11 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
       }
     >
       <Stack gap='md'>
+        {blocked && (
+          <Alert color='red' icon={<FontAwesomeIcon icon={faBan} />}>
+            <Text size='sm'>{tExt('pages.server.modpacks.install.warnings.blocked', {})}</Text>
+          </Alert>
+        )}
         {queryError && <Alert color='red'>{httpErrorToHuman(queryError)}</Alert>}
 
         <SimpleGrid cols={{ base: 1, sm: 2 }}>
@@ -338,7 +379,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
               setGameVersion(null);
               setVersionId(null);
             }}
-            disabled={facets.isLoading || loaderOptions.length === 0}
+            disabled={facets.isLoading || loaderOptions.length === 0 || blocked}
             placeholder={loaderOptions.length === 0 && facets.isSuccess ? tExt('loaders.unknown', {}) : undefined}
           />
           <Select
@@ -351,7 +392,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
               setGameVersion(value);
               setVersionId(null);
             }}
-            disabled={!filtered.data || gameVersionOptions.length === 0}
+            disabled={!filtered.data || gameVersionOptions.length === 0 || blocked}
           />
         </SimpleGrid>
 
@@ -362,7 +403,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
           data={versionOptions}
           value={versionId}
           onChange={setVersionId}
-          disabled={!filtered.data || versionOptions.length === 0}
+          disabled={!filtered.data || versionOptions.length === 0 || blocked}
           error={
             filtered.data && !resolving && versionOptions.length === 0
               ? tExt('pages.server.modpacks.install.noVersions', {})
@@ -382,12 +423,12 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
               {
                 value: 'replace',
                 label: tExt('pages.server.modpacks.install.modes.replace', {}),
-                disabled: !canReplace,
+                disabled: !canReplace || blocked,
               },
               {
                 value: 'wipe',
                 label: tExt('pages.server.modpacks.install.modes.wipe', {}),
-                disabled: !canCleanInstall,
+                disabled: !canCleanInstall || blocked,
               },
             ]}
           />
@@ -416,6 +457,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
             }
             data={imageOptions}
             value={dockerImage ?? overview.currentImage}
+            disabled={blocked}
             onChange={(value) => {
               setImageTouched(true);
               setDockerImage(value);
@@ -423,11 +465,35 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
           />
         )}
 
+        {canCreateBackup && (
+          <Switch
+            label={tExt('pages.server.modpacks.install.createBackup', {})}
+            description={tExt('pages.server.modpacks.install.createBackupDescription', {})}
+            checked={createBackupFirst}
+            disabled={loading || blocked}
+            onChange={(event) => setCreateBackupFirst(event.currentTarget.checked)}
+          />
+        )}
+
         <Checkbox
           checked={acceptEula}
+          disabled={loading || blocked}
           onChange={(event) => setAcceptEula(event.currentTarget.checked)}
           label={tExt('pages.server.modpacks.install.acceptEula', {}).md()}
         />
+
+        {ramWarning && (
+          <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
+            <Text size='sm' component='div'>
+              {tExt(
+                ramWarning === 'low'
+                  ? 'pages.server.modpacks.install.warnings.lowRam'
+                  : 'pages.server.modpacks.install.warnings.largePackRam',
+                { memory: server.limits.memory.toLocaleString() },
+              ).md()}
+            </Text>
+          </Alert>
+        )}
 
         {(serverBusy ||
           loaderChanged ||
@@ -483,6 +549,7 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
             leftSection={<FontAwesomeIcon icon={faDownload} />}
             loading={loading || resolving}
             disabled={
+              blocked ||
               serverBusy ||
               !selectedVersion ||
               !selectedVersion.downloadable ||
@@ -490,9 +557,11 @@ export default function InstallModpackModal({ opened, onClose, target, overview 
             }
             onClick={doInstall}
           >
-            {tExt('pages.server.modpacks.install.submit', {})}
+            {creatingBackup
+              ? tExt('pages.server.modpacks.install.creatingBackup', {})
+              : tExt('pages.server.modpacks.install.submit', {})}
           </Button>
-          <Button variant='default' onClick={onClose}>
+          <Button variant='default' disabled={loading} onClick={onClose}>
             {t('common.button.cancel', {})}
           </Button>
         </ModalFooter>

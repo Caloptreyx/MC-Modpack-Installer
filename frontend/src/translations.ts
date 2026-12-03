@@ -10,6 +10,7 @@ const translations = defineTranslations({
     providers: {
       modrinth: 'Modrinth',
       curseforge: 'CurseForge',
+      upload: 'Uploaded',
     },
     loaders: {
       fabric: 'Fabric',
@@ -58,6 +59,10 @@ const translations = defineTranslations({
             matchServer: 'Match this server',
             matchServerHint: 'Only show packs for {loader} on Minecraft {version}',
             clearFilters: 'Clear filters',
+            uploadModpack: 'Upload modpack',
+            recommended: {
+              title: 'Recommended modpacks',
+            },
             results: '{count} modpacks',
             curseforgeUnavailable: 'CurseForge needs an API key configured by an administrator.',
             empty: {
@@ -72,6 +77,8 @@ const translations = defineTranslations({
             updated: 'Updated',
             clientOnly: 'Client only',
             clientOnlyHint: 'The author marked this modpack as not supported on servers.',
+            blocked: 'Blocked',
+            blockedHint: 'This modpack has been blocked by an administrator.',
             install: 'Install',
             view: 'View details',
           },
@@ -89,6 +96,19 @@ const translations = defineTranslations({
             view: 'View',
             missingFiles:
               '{count} file(s) could not be downloaded automatically. See **MODPACK-MISSING-FILES.txt** in the server files.',
+            missingSectionTitle: 'Missing CurseForge files ({count})',
+            missingSectionDescription:
+              'These files block third-party downloads on CurseForge. Download each file from CurseForge, then upload or drop the .jar below to verify and install it.',
+            downloadOnCurseforge: 'Download',
+            uploadJar: 'Upload .jar',
+            uploadingJar: 'Verifying…',
+            uploadSuccess: 'Verified and installed {file}.',
+            dropUnmatched:
+              'Could not match {file} to a listed missing file. Use the Upload button on the matching row.',
+            missingNoVerification: 'No hash available for automatic verification; upload manually to mods/.',
+            preservedConfigsTitle: '{count} user-edited config file(s) preserved',
+            preservedConfigsDescription:
+              'Your customized configs were kept intact. New pack defaults were saved beside them with a **.modpack-new** suffix:',
             removedMods: '{count} client-only mod(s) were removed from the server.',
           },
           details: {
@@ -96,6 +116,7 @@ const translations = defineTranslations({
             by: 'by {authors}',
             install: 'Install modpack',
             openOn: 'Open on {provider}',
+            blocked: 'This modpack has been **blocked by an administrator** and cannot be installed.',
             stats: {
               downloads: 'Downloads',
               follows: 'Follows',
@@ -178,16 +199,44 @@ const translations = defineTranslations({
             dockerImageMismatch:
               'The current docker image provides Java {current}, but Minecraft {version} needs Java {java}. The server may not start.',
             acceptEula: 'I accept the [Minecraft EULA](https://aka.ms/MinecraftEULA)',
+            createBackup: 'Create backup before installing',
+            createBackupDescription: 'Creates a server backup before replacing or wiping any files.',
+            creatingBackup: 'Creating backup…',
+            backupFailed: 'Backup failed — installation aborted: {error}',
             warnings: {
               loaderChange: 'The server currently runs **{current}**. Installing replaces it with **{next}**.',
               versionChange: 'The server changes from Minecraft **{current}** to **{next}**.',
               clientOnly: 'This modpack is marked as client-only and will most likely not run on a server.',
               notDownloadable: 'The author does not allow third-party downloads of this version.',
               serverBusy: 'The server is currently installing or restoring a backup.',
+              blocked: 'This modpack has been blocked by an administrator and cannot be installed.',
+              lowRam:
+                'This server only has **{memory} MiB** of RAM allocated. Modded Minecraft typically needs at least **2048 MiB (2 GiB)** to start reliably.',
+              largePackRam:
+                'This server has **{memory} MiB** of RAM allocated, while this looks like a large modpack. At least **4096 MiB (4 GiB)** is recommended.',
             },
             notice:
               'The server is stopped and reinstalled with this modpack. Installation progress is shown in the console.',
             submit: 'Install',
+            toast: 'Installing {name}. Follow the progress in the console.',
+          },
+          upload: {
+            title: 'Upload custom modpack',
+            dropzoneTitle: 'Drop a .mrpack or CurseForge .zip modpack here',
+            dropzoneSubtitle: 'Supports Modrinth (.mrpack) and CurseForge (.zip) modpack archives.',
+            chooseFile: 'Choose file',
+            changeFile: 'Change file',
+            parsing: 'Inspecting archive…',
+            formatModrinth: 'Modrinth (.mrpack)',
+            formatCurseforge: 'CurseForge (.zip)',
+            packName: 'Modpack name',
+            versionName: 'Version',
+            modsCount: '{count} mod(s)',
+            curseforgeKeyMissing:
+              'CurseForge is not configured with an API key on this panel. Installing a CurseForge .zip requires an administrator to configure one.',
+            uploading: 'Uploading modpack ({percent}%)…',
+            starting: 'Starting installation…',
+            submit: 'Upload & install',
             toast: 'Installing {name}. Follow the progress in the console.',
           },
         },
@@ -197,6 +246,7 @@ const translations = defineTranslations({
           tabs: {
             providers: 'Platforms',
             installation: 'Installation',
+            policies: 'Policies',
           },
           providers: {
             modrinth: 'Enable Modrinth',
@@ -226,6 +276,15 @@ const translations = defineTranslations({
             excludedMods: 'Additional client-only mods',
             excludedModsDescription:
               'Removed from the server after installing. Enter mod ids (e.g. oculus) or filename patterns (e.g. *-client-*.jar).',
+          },
+          policies: {
+            blockedProjects: 'Blocked modpacks',
+            blockedProjectsDescription:
+              'Prevent servers from installing specific modpacks. Enter as modrinth:<id-or-slug> or curseforge:<id> (e.g. modrinth:fabulously-optimized, curseforge:925200).',
+            recommendedProjects: 'Recommended modpacks',
+            recommendedProjectsDescription:
+              'Featured in a Recommended strip at the top of the modpack browser. Enter as modrinth:<id-or-slug> or curseforge:<id>.',
+            invalidEntries: 'Invalid format: {entries}. Use modrinth:<id-or-slug> or curseforge:<id>.',
           },
           button: {
             save: 'Save',

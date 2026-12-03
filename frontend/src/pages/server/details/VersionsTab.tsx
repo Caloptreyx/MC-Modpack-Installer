@@ -23,6 +23,7 @@ import getVersions from '../../../api/server/getVersions.ts';
 import LoaderBadge from '../../../components/LoaderBadge.tsx';
 import ReleaseTypeBadge from '../../../components/ReleaseTypeBadge.tsx';
 import { compactNumber } from '../../../lib/format.ts';
+import { isProjectBlocked } from '../../../lib/policy.ts';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
 import {
   type Loader,
@@ -50,6 +51,7 @@ export default function VersionsTab({ modpack, overview, onInstall }: Props) {
   const { t: tExt } = useExtTranslations();
   const { server } = useServerStore();
   const serverBusy = isServerBusy(server.status);
+  const blocked = isProjectBlocked(overview.blockedProjects, modpack.provider, modpack.id, modpack.slug);
 
   const [loaderFilter, setLoaderFilter] = useState<Loader | null>(null);
   const [gameVersionFilter, setGameVersionFilter] = useState<string | null>(null);
@@ -237,17 +239,19 @@ export default function VersionsTab({ modpack, overview, onInstall }: Props) {
                 </Tooltip>
                 <ServerCan action={['modpacks.install', 'settings.install']}>
                   <ConditionalTooltip
-                    enabled={!version.downloadable || serverBusy}
+                    enabled={!version.downloadable || serverBusy || blocked}
                     label={
-                      !version.downloadable
-                        ? tExt('pages.server.modpacks.versions.notDownloadable', {})
-                        : tExt('pages.server.modpacks.install.warnings.serverBusy', {})
+                      blocked
+                        ? tExt('pages.server.modpacks.card.blockedHint', {})
+                        : !version.downloadable
+                          ? tExt('pages.server.modpacks.versions.notDownloadable', {})
+                          : tExt('pages.server.modpacks.install.warnings.serverBusy', {})
                     }
                   >
                     <Button
                       size='xs'
                       variant='light'
-                      disabled={!version.downloadable || serverBusy}
+                      disabled={!version.downloadable || serverBusy || blocked}
                       leftSection={<FontAwesomeIcon icon={faDownload} />}
                       onClick={() => onInstall(version)}
                     >

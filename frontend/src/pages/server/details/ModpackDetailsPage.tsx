@@ -3,6 +3,7 @@ import { faDiscord } from '@fortawesome/free-brands-svg-icons';
 import {
   faArrowLeft,
   faArrowUpRightFromSquare,
+  faBan,
   faBook,
   faBug,
   faCalendar,
@@ -37,6 +38,7 @@ import LoaderBadge from '../../../components/LoaderBadge.tsx';
 import ModpackIcon from '../../../components/ModpackIcon.tsx';
 import ProviderMark from '../../../components/ProviderMark.tsx';
 import { compactNumber } from '../../../lib/format.ts';
+import { isProjectBlocked } from '../../../lib/policy.ts';
 import { modpackQueryKeys } from '../../../lib/queryKeys.ts';
 import { type ModpackDetails, type Overview, providerSchema } from '../../../lib/schemas.ts';
 import { isServerBusy, safeExternalUrl } from '../../../lib/url.ts';
@@ -132,6 +134,7 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
 
   const modpack: ModpackDetails = details.data;
   const serverBusy = isServerBusy(server.status);
+  const blocked = isProjectBlocked(overview.blockedProjects, modpack.provider, modpack.id, modpack.slug);
   const safeModpackUrl = safeExternalUrl(modpack.url);
   const safeLinks = modpack.links.flatMap((link) => {
     const url = safeExternalUrl(link.url);
@@ -144,6 +147,7 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
   const target: InstallTarget = {
     provider: modpack.provider,
     projectId: modpack.id,
+    slug: modpack.slug,
     name: modpack.name,
     iconUrl: modpack.iconUrl,
     clientOnly: modpack.clientOnly,
@@ -193,13 +197,17 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
           <Stack gap='xs' align='stretch'>
             <ServerCan action={['modpacks.install', 'settings.install']}>
               <ConditionalTooltip
-                enabled={serverBusy}
-                label={tExt('pages.server.modpacks.install.warnings.serverBusy', {})}
+                enabled={serverBusy || blocked}
+                label={
+                  blocked
+                    ? tExt('pages.server.modpacks.card.blockedHint', {})
+                    : tExt('pages.server.modpacks.install.warnings.serverBusy', {})
+                }
               >
                 <Button
                   size='md'
                   color='blue'
-                  disabled={serverBusy}
+                  disabled={serverBusy || blocked}
                   leftSection={<FontAwesomeIcon icon={faDownload} />}
                   onClick={() => onInstall(target)}
                 >
@@ -265,6 +273,13 @@ export default function ModpackDetailsPage({ overview, onInstall }: Props) {
         </Group>
       </Card>
 
+      {blocked && (
+        <Alert color='red' icon={<FontAwesomeIcon icon={faBan} />}>
+          <Text size='sm' component='div'>
+            {tExt('pages.server.modpacks.details.blocked', {}).md()}
+          </Text>
+        </Alert>
+      )}
       {modpack.clientOnly && (
         <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
           <Text size='sm' component='div'>

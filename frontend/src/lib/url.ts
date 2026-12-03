@@ -11,6 +11,19 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
   }
 }
 
+/** Returns the trimmed URL only if it uses an explicit https: scheme, otherwise null. */
+export function safeHttpsUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether the server is in an active transitional state that blocks starting a new install.
  * Failed states (`install_failed`, `backup_restore_failed`) remain retryable, matching the backend.

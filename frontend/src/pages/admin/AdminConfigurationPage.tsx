@@ -23,6 +23,7 @@ import getSettings from '../../api/admin/getSettings.ts';
 import updateSettings from '../../api/admin/updateSettings.ts';
 import verifyCurseforgeKey from '../../api/admin/verifyCurseforgeKey.ts';
 import { ProviderDot } from '../../components/ProviderMark.tsx';
+import { isValidProjectRef } from '../../lib/policy.ts';
 import { modpackQueryKeys } from '../../lib/queryKeys.ts';
 import { useExtTranslations } from '../../translations.ts';
 
@@ -63,6 +64,9 @@ export default function AdminConfigurationPage() {
   const keyConfigured = settings.curseforgeConfigured && !removingKey;
   const trimmedImage = settings.installerImage.trim();
   const validInstallerImage = trimmedImage.length > 0 && !/\s/.test(trimmedImage);
+  const invalidBlocked = settings.blockedProjects.filter((entry) => !isValidProjectRef(entry));
+  const invalidRecommended = settings.recommendedProjects.filter((entry) => !isValidProjectRef(entry));
+  const validForm = validInstallerImage && invalidBlocked.length === 0 && invalidRecommended.length === 0;
 
   const doSave = async () => {
     setSaving(true);
@@ -74,6 +78,8 @@ export default function AdminConfigurationPage() {
         allowCleanInstall: settings.allowCleanInstall,
         installerImage: trimmedImage,
         excludedMods: settings.excludedMods,
+        blockedProjects: settings.blockedProjects,
+        recommendedProjects: settings.recommendedProjects,
       });
       setSettings(saved);
       setApiKey('');
@@ -110,6 +116,7 @@ export default function AdminConfigurationPage() {
         <Tabs.List>
           <Tabs.Tab value='providers'>{tExt('pages.admin.modpacks.tabs.providers', {})}</Tabs.Tab>
           <Tabs.Tab value='installation'>{tExt('pages.admin.modpacks.tabs.installation', {})}</Tabs.Tab>
+          <Tabs.Tab value='policies'>{tExt('pages.admin.modpacks.tabs.policies', {})}</Tabs.Tab>
         </Tabs.List>
 
         <Tabs.Panel value='providers' pt='md'>
@@ -223,11 +230,48 @@ export default function AdminConfigurationPage() {
             </fieldset>
           </Stack>
         </Tabs.Panel>
+
+        <Tabs.Panel value='policies' pt='md'>
+          <Stack gap='md'>
+            <fieldset disabled={!canManage} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+              <TagsInput
+                label={tExt('pages.admin.modpacks.policies.blockedProjects', {})}
+                description={tExt('pages.admin.modpacks.policies.blockedProjectsDescription', {})}
+                allowReordering={canManage}
+                value={settings.blockedProjects}
+                error={
+                  invalidBlocked.length > 0
+                    ? tExt('pages.admin.modpacks.policies.invalidEntries', { entries: invalidBlocked.join(', ') })
+                    : undefined
+                }
+                onChange={(blockedProjects) => {
+                  if (canManage) update({ blockedProjects });
+                }}
+              />
+            </fieldset>
+            <fieldset disabled={!canManage} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+              <TagsInput
+                label={tExt('pages.admin.modpacks.policies.recommendedProjects', {})}
+                description={tExt('pages.admin.modpacks.policies.recommendedProjectsDescription', {})}
+                allowReordering={canManage}
+                value={settings.recommendedProjects}
+                error={
+                  invalidRecommended.length > 0
+                    ? tExt('pages.admin.modpacks.policies.invalidEntries', { entries: invalidRecommended.join(', ') })
+                    : undefined
+                }
+                onChange={(recommendedProjects) => {
+                  if (canManage) update({ recommendedProjects });
+                }}
+              />
+            </fieldset>
+          </Stack>
+        </Tabs.Panel>
       </Tabs>
 
       <Group justify='flex-end'>
         <AdminCan action='modpacks.manage' cantSave>
-          <Button onClick={doSave} loading={saving} disabled={!validInstallerImage}>
+          <Button onClick={doSave} loading={saving} disabled={!validForm}>
             {tExt('pages.admin.modpacks.button.save', {})}
           </Button>
         </AdminCan>
