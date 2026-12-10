@@ -314,6 +314,7 @@ mod post {
                         server.uuid,
                         &wings_api::servers_server_files_contents::get::Query {
                             file: Some(UPLOAD_ARCHIVE.into()),
+                            download: Some(true),
                             max_size: Some(MAX_ARCHIVE_BYTES),
                             ignored,
                             ..Default::default()
