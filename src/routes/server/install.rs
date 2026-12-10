@@ -7,14 +7,16 @@ mod post {
         providers::{Client, ModpackSource, Provider},
         zip_manifest::{
             ExtractedManifest, MAX_ARCHIVE_BYTES, ManifestLookup, extract_manifest_from_reader,
-            fetch_remote_curseforge_manifest,
+            fetch_remote_curseforge_manifest, read_bounded_stream_to_tempfile,
         },
     };
     use axum::http::StatusCode;
+    use compact_str::ToCompactString;
     use garde::Validate;
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
+        jwt::BasePayload,
         models::{
             ByUuid, UpdatableModel,
             server::{GetServer, GetServerActivityLogger, Server, ServerStatus, UpdateServerOptions},
@@ -22,7 +24,6 @@ mod post {
         },
         response::{ApiResponse, ApiResponseResult},
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use utoipa::ToSchema;
 
     /// Only active transitional operations block starting a new install; a server
@@ -269,10 +270,8 @@ mod post {
                 }
 
                 let ignored = server.0.subuser_ignored_files.clone();
-                let wings = server
-                    .node
-                    .fetch_cached(&state.database)
-                    .await?
+                let node = server.node.fetch_cached(&state.database).await?;
+                let wings = node
                     .api_client(&state.database)
                     .await?
                     .ignoring(ignored.clone().unwrap_or_default());
@@ -306,47 +305,77 @@ mod post {
                         .ok();
                 }
 
-                // Stream the uploaded archive from Wings into a bounded tempfile on the panel
-                // to inspect its manifest and pre-resolve any CurseForge file IDs without ever
-                // passing the CurseForge API key into the install container.
-                let reader = match wings
-                    .get_servers_server_files_contents(
-                        server.uuid,
-                        &wings_api::servers_server_files_contents::get::Query {
-                            file: Some(UPLOAD_ARCHIVE.into()),
-                            download: Some(true),
-                            max_size: Some(MAX_ARCHIVE_BYTES),
-                            ignored,
-                            ..Default::default()
+                // Stream the uploaded archive from Wings via `/download/file` (Wings's
+                // `/files/contents` refuses archive files with HTTP 417) into a bounded tempfile
+                // on the panel to inspect its manifest and pre-resolve any CurseForge file IDs
+                // without ever passing the CurseForge API key into the install container.
+                #[derive(Serialize)]
+                struct FileDownloadJwt<'a> {
+                    #[serde(flatten)]
+                    base: BasePayload,
+                    file_path: std::path::PathBuf,
+                    ignored_files: &'a [compact_str::CompactString],
+                    server_uuid: uuid::Uuid,
+                    unique_id: uuid::Uuid,
+                    credential: Option<uuid::Uuid>,
+                }
+
+                let now = chrono::Utc::now().timestamp();
+                let download_jwt = node
+                    .create_jwt(
+                        &state.database,
+                        &state.jwt,
+                        &FileDownloadJwt {
+                            base: BasePayload {
+                                scope: "file-download".into(),
+                                issuer: "panel".into(),
+                                subject: Some(user.uuid.to_compact_string()),
+                                audience: Vec::new(),
+                                expiration_time: Some(now + 60),
+                                not_before: None,
+                                issued_at: Some(now),
+                                jwt_id: uuid::Uuid::new_v4().to_compact_string(),
+                            },
+                            file_path: std::path::PathBuf::from(format!("/{UPLOAD_ARCHIVE}")),
+                            ignored_files: ignored.as_deref().unwrap_or(&[]),
+                            server_uuid: server.uuid,
+                            unique_id: uuid::Uuid::new_v4(),
+                            credential: None,
                         },
                     )
-                    .await
-                {
-                    Ok(reader) => reader,
-                    Err(wings_api::client::ApiHttpError::Http(StatusCode::NOT_FOUND, _)) => {
-                        return ApiResponse::error("uploaded modpack archive not found in server root")
-                            .with_status(StatusCode::BAD_REQUEST)
-                            .ok();
-                    }
-                    Err(wings_api::client::ApiHttpError::Http(StatusCode::PAYLOAD_TOO_LARGE, _)) => {
-                        return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
-                            .with_status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .ok();
-                    }
-                    Err(err) => return Err(err.into()),
-                };
+                    .await?;
 
-                let std_file = tempfile::tempfile()?;
-                let mut async_file = tokio::fs::File::from_std(std_file);
-                let mut limited = reader.take(MAX_ARCHIVE_BYTES + 1);
-                let copied = tokio::io::copy(&mut limited, &mut async_file).await?;
-                if copied > MAX_ARCHIVE_BYTES {
-                    return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
-                        .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                let encoded_jwt: String =
+                    url::form_urlencoded::byte_serialize(download_jwt.as_bytes()).collect();
+                let response = wings
+                    .request_raw(
+                        reqwest::Method::GET,
+                        format!("/download/file?token={encoded_jwt}"),
+                    )
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        crate::providers::user_error(
+                            format!("failed to download uploaded archive from node: {err}"),
+                            StatusCode::BAD_GATEWAY,
+                        )
+                    })?;
+
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return ApiResponse::error("uploaded modpack archive not found in server root")
+                        .with_status(StatusCode::BAD_REQUEST)
                         .ok();
                 }
-                async_file.flush().await?;
-                let mut std_file = async_file.into_std().await;
+                if !response.status().is_success() {
+                    return ApiResponse::error(format!(
+                        "node returned HTTP {} while reading uploaded archive",
+                        response.status()
+                    ))
+                    .with_status(StatusCode::BAD_GATEWAY)
+                    .ok();
+                }
+
+                let (mut std_file, copied) = read_bounded_stream_to_tempfile(response).await?;
 
                 let extracted = tokio::task::spawn_blocking(move || {
                     extract_manifest_from_reader(&mut std_file, copied, ManifestLookup::UploadAuto)

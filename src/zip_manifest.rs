@@ -507,7 +507,7 @@ async fn fetch_range_exact(
     Ok(bytes)
 }
 
-async fn read_bounded_stream_to_tempfile(
+pub async fn read_bounded_stream_to_tempfile(
     response: reqwest::Response,
 ) -> Result<(std::fs::File, u64), anyhow::Error> {
     let std_file = tempfile::tempfile()?;
