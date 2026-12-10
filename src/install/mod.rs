@@ -71,7 +71,7 @@ pub fn encode_curseforge_resolved(
 
 fn wrapper(cf_resolved_b64: Option<&str>) -> String {
     let mut out = format!(
-        "#!/bin/bash\nset -e\nWORKDIR=$(mktemp -d /tmp/modpack-installer.XXXXXX)\nchmod 700 \"$WORKDIR\"\ncat > \"$WORKDIR/install.py\" <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\n"
+        "#!/bin/bash\nset -e\nBASE_TMP=/var/tmp\nif [ ! -d \"$BASE_TMP\" ] || [ ! -w \"$BASE_TMP\" ]; then BASE_TMP=/tmp; fi\nWORKDIR=$(mktemp -d \"$BASE_TMP/modpack-installer.XXXXXX\")\nchmod 700 \"$WORKDIR\"\ncat > \"$WORKDIR/install.py\" <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\n"
     );
     if let Some(payload) = cf_resolved_b64 {
         out.push_str(&format!(
@@ -205,7 +205,7 @@ mod tests {
     fn installer_cannot_terminate_the_heredoc_early() {
         assert!(!INSTALLER.lines().any(|line| line.trim() == HEREDOC_DELIMITER));
         let wrapped = wrapper(None);
-        assert!(wrapped.contains("WORKDIR=$(mktemp -d /tmp/modpack-installer.XXXXXX)"));
+        assert!(wrapped.contains("WORKDIR=$(mktemp -d \"$BASE_TMP/modpack-installer.XXXXXX\")"));
         assert!(wrapped.ends_with(
             "MPI_ROOT=/mnt/server MPI_WORKDIR=\"$WORKDIR\" exec python3 -I \"$WORKDIR/install.py\"\n"
         ));

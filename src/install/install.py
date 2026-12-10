@@ -566,7 +566,13 @@ def ensure_tmp_isolated():
             TMP = work
             return TMP
 
-    base_dir = "/tmp" if Path("/tmp").is_dir() else None
+    # Prefer /var/tmp (overlayfs with ample disk space) over /tmp (which Wings mounts as a small tmpfs).
+    base_dir = None
+    for candidate_base in ("/var/tmp", "/tmp"):
+        p = Path(candidate_base)
+        if p.is_dir() and os.access(p, os.W_OK) and not p.resolve().is_relative_to(root_resolved):
+            base_dir = candidate_base
+            break
     created = Path(tempfile.mkdtemp(prefix="modpack-installer-", dir=base_dir))
     os.chmod(created, 0o700)
     if created.resolve().is_relative_to(root_resolved):
