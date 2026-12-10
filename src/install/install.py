@@ -12,10 +12,13 @@ installation, apply overrides, install the mod loader, drop client-only mods and
 write `.modpack-installer.json` atomically.
 """
 
+import base64
 import concurrent.futures
 import datetime
 import fnmatch
+import gzip
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -23,6 +26,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -38,10 +42,15 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(os.environ.get("MPI_ROOT", "/mnt/server"))
-TMP = ROOT / ".modpack-installer-tmp"
+WORKDIR = os.environ.get("MPI_WORKDIR", "").strip()
+# Container-local ephemeral workspace strictly outside ROOT (/mnt/server).
+# Initialized lazily by ensure_tmp_isolated() so attacker-controlled server files
+# can never pre-populate or overwrite installer temp dirs, JREs, or loader jars.
+TMP = None
 MARKER = ROOT / ".modpack-installer.json"
 MISSING_FILE = ROOT / "MODPACK-MISSING-FILES.txt"
 UPLOAD_ARCHIVE = ".modpack-installer-upload.zip"
+INTERNAL_PREFIX = ".modpack-installer"
 CONFIG_DIRS = ("config", "defaultconfigs")
 MODPACK_NEW_SUFFIX = ".modpack-new"
 
@@ -55,9 +64,7 @@ VERSION_NAME = os.environ.get("MPI_VERSION_NAME", "")
 ICON_URL = os.environ.get("MPI_ICON_URL", "")
 INSTALL_MODE = os.environ.get("MPI_INSTALL_MODE", "replace")
 ACCEPT_EULA = os.environ.get("MPI_ACCEPT_EULA", "0") == "1"
-# Remove the CurseForge key from the process environment immediately so child
-# processes (such as Java loader installers) can never inherit it.
-CF_API_KEY = os.environ.pop("MPI_CF_API_KEY", "").strip()
+CF_RESOLVED_FILE = os.environ.get("MPI_CF_RESOLVED_FILE", "").strip()
 EXCLUDE_PATTERNS = [
     line.strip().lower()
     for line in os.environ.get("MPI_EXCLUDE", "").splitlines()
@@ -69,7 +76,6 @@ PROGRESS_FILE = os.environ.get("INSTALL_PROGRESS_FILE", "")
 STATUS_FILE = os.environ.get("INSTALL_STATUS_FILE", "")
 WORKERS = 8
 
-CURSEFORGE_API = "https://api.curseforge.com"
 MODRINTH_API = "https://api.modrinth.com/v2"
 MCJARS_API = "https://versions.mcjars.app/api/v2"
 
@@ -79,6 +85,8 @@ MAX_MOD_METADATA_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_EXTRACT_FILES = 20_000
+MAX_DECOMPRESSION_RATIO = 100
+RATIO_CHECK_MIN_BYTES = 16 * 1024 * 1024
 INSTALLER_TIMEOUT_SECONDS = 600
 
 # Download hosts allowed inside a .mrpack (Modrinth modpack format specification).
@@ -116,7 +124,6 @@ ADOPTIUM_HOSTS = (
     "release-assets.githubusercontent.com",
 )
 API_HOSTS = (
-    "api.curseforge.com",
     "api.modrinth.com",
     "versions.mcjars.app",
     "meta.fabricmc.net",
@@ -198,7 +205,7 @@ KNOWN_CLIENT_ONLY = {
 }
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
-SENSITIVE_HEADERS = {"x-api-key", "authorization", "cookie"}
+SENSITIVE_HEADERS = {"authorization", "cookie"}
 
 # CurseForge class ids.
 CF_CLASS_MODS = 6
@@ -521,11 +528,75 @@ def safe_relative(path):
     return rel
 
 
+def is_internal_path(rel):
+    """Returns True if `rel` targets an installer-managed internal path."""
+    if not rel or not rel.parts:
+        return False
+    if any(part.lower().startswith(INTERNAL_PREFIX) for part in rel.parts):
+        return True
+    return rel.parts[0].lower() == MISSING_FILE.name.lower()
+
+
+def ensure_tmp_isolated():
+    """Returns a container-local ephemeral temp directory guaranteed to live outside ROOT."""
+    global TMP
+    root_resolved = ROOT.resolve()
+
+    if TMP is not None:
+        if TMP.is_symlink():
+            raise SecurityError("temporary directory must not be a symlink")
+        if TMP.resolve().is_relative_to(root_resolved):
+            raise SecurityError("refusing temporary directory inside server root")
+        TMP.mkdir(parents=True, exist_ok=True)
+        return TMP
+
+    if WORKDIR:
+        candidate = Path(WORKDIR)
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and not candidate.resolve().is_relative_to(root_resolved)
+        ):
+            work = candidate / "work"
+            if work.is_symlink():
+                raise SecurityError("temporary work directory must not be a symlink")
+            work.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if work.resolve().is_relative_to(root_resolved):
+                raise SecurityError("refusing temporary directory inside server root")
+            TMP = work
+            return TMP
+
+    base_dir = "/tmp" if Path("/tmp").is_dir() else None
+    created = Path(tempfile.mkdtemp(prefix="modpack-installer-", dir=base_dir))
+    os.chmod(created, 0o700)
+    if created.resolve().is_relative_to(root_resolved):
+        remove_path(created)
+        raise SecurityError("refusing temporary directory inside server root")
+    TMP = created
+    return TMP
+
+
+def cleanup_tmp(remove_workdir=False):
+    """Removes the ephemeral temp workspace (and optional wrapper workdir) without following symlinks."""
+    global TMP
+    if TMP is not None:
+        remove_path(TMP)
+        TMP = None
+    if remove_workdir and WORKDIR:
+        candidate = Path(WORKDIR)
+        try:
+            root_resolved = ROOT.resolve()
+            if not candidate.is_symlink() and candidate.is_dir() and not candidate.resolve().is_relative_to(root_resolved):
+                remove_path(candidate)
+        except OSError:
+            pass
+
+
 def validate_server_jarfile(value=None):
-    """Validates SERVER_JARFILE so egg variables can never escape ROOT."""
+    """Validates SERVER_JARFILE so egg variables can never escape ROOT or hit internal paths."""
     raw = SERVER_JARFILE if value is None else value
     rel = safe_relative(raw)
-    if rel is None or rel.parts[0] == TMP.name:
+    if rel is None or is_internal_path(rel):
         raise InstallError(f"unsafe SERVER_JARFILE: {raw!r}")
     return rel
 
@@ -583,9 +654,19 @@ def atomic_write_text(rel, content):
     return dest
 
 
+def validate_zip_member_type(info):
+    """Rejects symlink and special-file (FIFO/device/socket) entries inside ZIP archives."""
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == stat.S_IFLNK:
+        raise SecurityError(f"archive contains a symlink entry: {info.filename!r}")
+    if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+        raise SecurityError(f"archive contains an unsupported special file entry: {info.filename!r}")
+
+
 def read_zip_limited(archive, name, max_bytes=MAX_MANIFEST_BYTES):
     """Reads a zip member with an upper byte bound (defends against spoofed headers / zip bombs)."""
     info = archive.getinfo(name)
+    validate_zip_member_type(info)
     if info.file_size > max_bytes:
         raise InstallError(f"{name} exceeds maximum allowed size ({max_bytes} bytes)")
     with archive.open(info) as source:
@@ -596,21 +677,31 @@ def read_zip_limited(archive, name, max_bytes=MAX_MANIFEST_BYTES):
 
 
 def extract_member_limited(archive, info, destination, budget):
-    """Extracts a single zip member while enforcing total file count and byte budgets."""
+    """Extracts a single zip member while enforcing file-type, count, byte, and ratio budgets."""
+    validate_zip_member_type(info)
     budget["files"] += 1
     if budget["files"] > MAX_EXTRACT_FILES:
         raise InstallError(f"archive exceeds maximum file count ({MAX_EXTRACT_FILES})")
     destination.parent.mkdir(parents=True, exist_ok=True)
     remove_path(destination)
+    written = 0
     try:
-        with archive.open(info) as source, open(destination, "wb") as out:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(destination, flags, 0o644)
+        with archive.open(info) as source, os.fdopen(fd, "wb") as out:
             while True:
                 chunk = source.read(256 * 1024)
                 if not chunk:
                     break
+                written += len(chunk)
                 budget["bytes"] += len(chunk)
                 if budget["bytes"] > MAX_EXTRACT_BYTES:
                     raise InstallError(f"archive exceeds maximum extracted size ({MAX_EXTRACT_BYTES} bytes)")
+                if written > RATIO_CHECK_MIN_BYTES and info.compress_type != zipfile.ZIP_STORED:
+                    if info.compress_size <= 0 or written > info.compress_size * MAX_DECOMPRESSION_RATIO:
+                        raise SecurityError(
+                            f"archive member {info.filename!r} exceeds maximum decompression ratio"
+                        )
                 out.write(chunk)
     except BaseException:
         remove_path(destination)
@@ -707,7 +798,9 @@ def parse_modrinth(archive):
     for entry in index.get("files") or []:
         rel = safe_relative(entry.get("path") or "")
         if rel is None:
-            raise InstallError(f"modpack contains an unsafe path: {entry.get('path')!r}")
+            raise SecurityError(f"modpack contains an unsafe path: {entry.get('path')!r}")
+        if is_internal_path(rel):
+            raise SecurityError(f"modpack contains a reserved internal path: {entry.get('path')!r}")
         if (entry.get("env") or {}).get("server") == "unsupported":
             skipped.append(str(rel))
             continue
@@ -737,10 +830,47 @@ def parse_modrinth(archive):
     }
 
 
-def curseforge_headers():
-    if not CF_API_KEY:
-        raise InstallError("the CurseForge API key is not configured")
-    return {"x-api-key": CF_API_KEY}
+def load_resolved_curseforge():
+    """Loads pre-resolved CurseForge file/mod metadata generated on the panel backend."""
+    if not CF_RESOLVED_FILE:
+        raise InstallError("CurseForge file metadata was not provided by the panel")
+    resolved_path = Path(CF_RESOLVED_FILE)
+    if resolved_path.is_symlink() or not resolved_path.is_file():
+        raise SecurityError("pre-resolved CurseForge metadata file is missing or invalid")
+    if resolved_path.resolve().is_relative_to(ROOT.resolve()):
+        raise SecurityError("pre-resolved CurseForge metadata must not live inside server root")
+    if resolved_path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise SecurityError("pre-resolved CurseForge metadata exceeds maximum allowed size")
+
+    raw_b64 = resolved_path.read_text(encoding="utf-8")
+    try:
+        compressed = base64.b64decode("".join(raw_b64.split()), validate=True)
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
+            payload = gz.read(MAX_MANIFEST_BYTES + 1)
+    except (ValueError, OSError) as err:
+        raise InstallError(f"could not decode pre-resolved CurseForge metadata: {err}") from err
+    if len(payload) > MAX_MANIFEST_BYTES:
+        raise SecurityError("pre-resolved CurseForge metadata exceeds maximum decompressed size")
+
+    try:
+        data = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as err:
+        raise InstallError(f"could not parse pre-resolved CurseForge metadata: {err}") from err
+
+    raw_files = data.get("files")
+    raw_mods = data.get("mods")
+    if not isinstance(raw_files, dict) or not isinstance(raw_mods, dict):
+        raise InstallError("pre-resolved CurseForge metadata has invalid structure")
+
+    cf_files = {}
+    for key, value in raw_files.items():
+        if isinstance(value, dict):
+            cf_files[int(key)] = value
+    cf_mods = {}
+    for key, value in raw_mods.items():
+        if isinstance(value, dict):
+            cf_mods[int(key)] = value
+    return cf_files, cf_mods
 
 
 def chunks(items, size):
@@ -798,19 +928,11 @@ def parse_curseforge(archive):
             loader = (name, version)
 
     entries = [entry for entry in manifest.get("files") or [] if entry.get("required", True)]
-    file_ids = sorted({int(entry["fileID"]) for entry in entries})
-    mod_ids = sorted({int(entry["projectID"]) for entry in entries})
-    headers = curseforge_headers()
-
-    log(f"resolving {len(file_ids)} CurseForge files")
-    cf_files = {}
-    for batch in chunks(file_ids, 500):
-        for file in post_json(f"{CURSEFORGE_API}/v1/mods/files", {"fileIds": batch}, headers).get("data") or []:
-            cf_files[int(file["id"])] = file
-    cf_mods = {}
-    for batch in chunks(mod_ids, 500):
-        for mod in post_json(f"{CURSEFORGE_API}/v1/mods", {"modIds": batch, "filterPcOnly": False}, headers).get("data") or []:
-            cf_mods[int(mod["id"])] = mod
+    if entries:
+        cf_files, cf_mods = load_resolved_curseforge()
+        log(f"loaded {len(cf_files)} pre-resolved CurseForge files from panel")
+    else:
+        cf_files, cf_mods = {}, {}
 
     # First pass: validate filenames and filter out skipped files so we never look up
     # skipped client-only files or resource/shader packs on Modrinth.
@@ -818,15 +940,23 @@ def parse_curseforge(archive):
     skipped = []
     blocked_sha1s = set()
     for entry in entries:
-        file = cf_files.get(int(entry["fileID"]))
-        mod = cf_mods.get(int(entry["projectID"])) or {}
-        mod_name = mod.get("name") or f"project {entry['projectID']}"
+        file_id = int(entry["fileID"])
+        project_id = int(entry["projectID"])
+        file = cf_files.get(file_id)
+        mod = cf_mods.get(project_id) or {}
+        mod_name = mod.get("name") or f"project {project_id}"
         if file is None:
-            raise InstallError(f"CurseForge file {entry['fileID']} of {mod_name} could not be resolved")
+            raise InstallError(f"CurseForge file {file_id} of {mod_name} could not be resolved")
+        file_mod_id = file.get("modId")
+        if file_mod_id is not None and int(file_mod_id) != project_id:
+            raise SecurityError(
+                f"CurseForge file {file_id} does not match project {project_id}"
+            )
 
         filename = str(file.get("fileName") or "")
-        if safe_relative(filename) is None or "/" in filename:
-            raise InstallError(f"CurseForge file {entry['fileID']} has an unsafe name: {filename!r}")
+        rel_name = safe_relative(filename)
+        if rel_name is None or "/" in filename or is_internal_path(rel_name):
+            raise SecurityError(f"CurseForge file {file_id} has an unsafe name: {filename!r}")
 
         class_id = mod.get("classId") or CF_CLASS_MODS
         game_versions = {str(v).lower() for v in file.get("gameVersions") or []}
@@ -920,9 +1050,10 @@ def parse_uploaded_archive(archive):
 
 
 def stage_path(target):
+    tmp = ensure_tmp_isolated()
     if isinstance(target, tuple):
-        return TMP / "files" / "@datapacks" / target[1]
-    return TMP / "files" / target
+        return tmp / "files" / "@datapacks" / target[1]
+    return tmp / "files" / target
 
 
 def stage_files(files):
@@ -1059,7 +1190,8 @@ def move_staged(
 
     Returns the list of POSIX relative paths of datapacks placed under <level>/datapacks/.
     """
-    staged_root = TMP / "files"
+    tmp = ensure_tmp_isolated()
+    staged_root = tmp / "files"
     if not staged_root.exists():
         return []
     decided = {} if protected_decided is None else protected_decided
@@ -1088,7 +1220,9 @@ def move_staged(
             continue
         rel = safe_relative(path.relative_to(staged_root).as_posix())
         if rel is None:
-            raise InstallError(f"staged file has an unsafe path: {path.name!r}")
+            raise SecurityError(f"staged file has an unsafe path: {path.name!r}")
+        if is_internal_path(rel):
+            raise SecurityError(f"staged file targets reserved internal path: {rel.as_posix()!r}")
         if should_skip_target(rel, protected, decided):
             remove_path(path)
             continue
@@ -1136,15 +1270,14 @@ def apply_overrides(
     for prefix in prefixes:
         clean = prefix.strip().strip("/")
         if clean:
-            if safe_relative(clean) is None:
-                raise InstallError(f"modpack has an unsafe overrides prefix: {prefix!r}")
+            prefix_rel = safe_relative(clean)
+            if prefix_rel is None or is_internal_path(prefix_rel):
+                raise SecurityError(f"modpack has an unsafe overrides prefix: {prefix!r}")
             base = clean + "/"
         else:
             base = ""
 
         for info in archive.infolist():
-            if info.is_dir():
-                continue
             if base:
                 if not info.filename.startswith(base):
                     continue
@@ -1153,9 +1286,21 @@ def apply_overrides(
                 inner = info.filename
                 if inner in PACK_META_FILES:
                     continue
+            validate_zip_member_type(info)
+            if info.is_dir():
+                dir_inner = inner.rstrip("/")
+                if dir_inner:
+                    dir_rel = safe_relative(dir_inner)
+                    if dir_rel is None:
+                        raise SecurityError(f"modpack override has an unsafe path: {info.filename!r}")
+                    if is_internal_path(dir_rel):
+                        raise SecurityError(f"modpack override targets reserved internal path: {info.filename!r}")
+                continue
             rel = safe_relative(inner)
             if rel is None:
-                raise InstallError(f"modpack override has an unsafe path: {info.filename!r}")
+                raise SecurityError(f"modpack override has an unsafe path: {info.filename!r}")
+            if is_internal_path(rel):
+                raise SecurityError(f"modpack override targets reserved internal path: {info.filename!r}")
             if should_skip_target(rel, protected, decided):
                 continue
             rel_str = rel.as_posix()
@@ -1206,10 +1351,8 @@ def tracked_mod_files(pack_files, override_paths):
 
 
 def wipe_server_root():
-    """Deletes every entry in ROOT except TMP without following symlinks."""
+    """Deletes every entry in ROOT without following symlinks (TMP lives outside ROOT)."""
     for entry in list(ROOT.iterdir()):
-        if entry.name == TMP.name:
-            continue
         remove_path(entry)
 
 
@@ -1358,10 +1501,13 @@ def run_mcjars_installation(build, staged_downloads=None):
                 zip_src = safe_dest(rel)
                 with zipfile.ZipFile(zip_src) as archive:
                     for info in archive.infolist():
+                        validate_zip_member_type(info)
                         member = normalize_zip_member(info.filename)
                         if member is None:
                             continue
                         target_rel = member if loc_rel == PurePosixPath(".") else loc_rel / member
+                        if is_internal_path(target_rel):
+                            raise SecurityError(f"loader archive targets reserved internal path: {info.filename!r}")
                         destination = safe_dest(target_rel)
                         if info.is_dir():
                             destination.mkdir(parents=True, exist_ok=True)
@@ -1377,19 +1523,20 @@ def run_mcjars_installation(build, staged_downloads=None):
 
 
 def ensure_java(minecraft):
+    tmp = ensure_tmp_isolated()
     feature = java_feature_version(minecraft)
-    java_home = TMP / f"jre-{feature}"
+    java_home = tmp / f"jre-{feature}"
     java = java_home / "bin" / "java"
-    if java.exists():
+    if java.is_file() and not java.is_symlink() and java.resolve().is_relative_to(java_home.resolve()):
         return java
     arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
         platform.machine().lower(), "x64"
     )
     url = f"https://api.adoptium.net/v3/binary/latest/{feature}/ga/linux/{arch}/jre/hotspot/normal/eclipse"
-    archive_path = TMP / f"jre-{feature}.tar.gz"
+    archive_path = tmp / f"jre-{feature}.tar.gz"
     log(f"downloading a Java {feature} runtime to run the loader installer")
     download(url, archive_path, allowed_hosts=ADOPTIUM_HOSTS)
-    extract_to = TMP / f"jre-{feature}-extract"
+    extract_to = tmp / f"jre-{feature}-extract"
     remove_path(extract_to)
     with tarfile.open(archive_path) as archive:
         archive.extractall(extract_to, filter="data")
@@ -1399,12 +1546,15 @@ def ensure_java(minecraft):
     entries[0].rename(java_home)
     remove_path(extract_to)
     archive_path.unlink(missing_ok=True)
+    if not java.is_file() or java.is_symlink() or not java.resolve().is_relative_to(java_home.resolve()):
+        raise SecurityError("downloaded Java runtime did not produce a valid container-local binary")
     return java
 
 
 def sanitized_subprocess_env(java_path):
     """Builds a minimal environment without secrets for invoking Java loader installers."""
-    java_user_home = TMP / "java-home"
+    tmp = ensure_tmp_isolated()
+    java_user_home = tmp / "java-home"
     java_user_home.mkdir(parents=True, exist_ok=True)
     return {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -1453,19 +1603,40 @@ def place_forge_server_jar():
 
 
 def run_official_installer(loader, version, minecraft, installer=None, java=None):
+    tmp = ensure_tmp_isolated()
     if java is None:
         java = ensure_java(minecraft)
     if installer is None:
         url = official_installer_url(loader, version, minecraft)
-        installer = TMP / "loader-installer.jar"
+        installer = tmp / "loader-installer.jar"
         log(f"downloading the official {loader} {version} installer")
         download(url, installer, allowed_hosts=LOADER_HOSTS)
+
+    root_resolved = ROOT.resolve()
+    tmp_resolved = tmp.resolve()
+    java_path = Path(java)
+    installer_path = Path(installer)
+    if (
+        java_path.is_symlink()
+        or not java_path.is_file()
+        or not java_path.resolve().is_relative_to(tmp_resolved)
+        or java_path.resolve().is_relative_to(root_resolved)
+    ):
+        raise SecurityError("refusing to execute Java binary outside isolated temp directory")
+    if (
+        installer_path.is_symlink()
+        or not installer_path.is_file()
+        or not installer_path.resolve().is_relative_to(tmp_resolved)
+        or installer_path.resolve().is_relative_to(root_resolved)
+    ):
+        raise SecurityError("refusing to execute loader installer outside isolated temp directory")
+
     log(f"running the {loader} installer, this can take a few minutes")
     try:
         result = subprocess.run(
-            [str(java), "-jar", str(installer), "--installServer", str(ROOT)],
+            [str(java_path), "-jar", str(installer_path), "--installServer", str(ROOT)],
             cwd=str(ROOT),
-            env=sanitized_subprocess_env(java),
+            env=sanitized_subprocess_env(java_path),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1544,11 +1715,12 @@ def pick_fallback_build(builds):
 
 
 def prepare_loader(loader, version, minecraft):
-    """Resolves and stages all loader artifacts in TMP before touching existing server files."""
+    """Resolves and stages all loader artifacts in container-local TMP before touching existing server files."""
     if not minecraft:
         raise InstallError("the modpack does not declare a Minecraft version")
+    tmp = ensure_tmp_isolated()
     kind = {"fabric": "FABRIC", "quilt": "QUILT", "forge": "FORGE", "neoforge": "NEOFORGE"}[loader]
-    stage_dir = TMP / "loader"
+    stage_dir = tmp / "loader"
     stage_dir.mkdir(parents=True, exist_ok=True)
     build, builds = mcjars_build(kind, minecraft, version)
     if build:
@@ -1808,155 +1980,159 @@ def main():
     )
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = None if INSTALL_MODE == "wipe" else read_previous_marker()
-    remove_path(TMP)
-    TMP.mkdir(parents=True)
+    tmp = ensure_tmp_isolated()
+    # Start with a clean staging directory inside container-local TMP.
+    for entry in list(tmp.iterdir()):
+        remove_path(entry)
 
-    # Phase 1: Acquire & stage everything into TMP before touching existing server files.
-    pack_path = TMP / "pack.zip"
-    if SOURCE == "upload":
-        progress(2, "Reading uploaded modpack")
-        upload_src = safe_dest(UPLOAD_ARCHIVE)
-        if not upload_src.is_file():
-            raise InstallError(f"uploaded modpack archive {UPLOAD_ARCHIVE} not found")
-        shutil.copyfile(upload_src, pack_path)
-    else:
-        progress(2, "Downloading modpack")
-        pack_allowed = MRPACK_DOWNLOAD_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
-        download(
-            PACK_URL,
-            pack_path,
-            {"sha1": PACK_SHA1} if PACK_SHA1 else None,
-            allowed_hosts=pack_allowed,
-        )
-
-    user_edited_configs = set()
-    prev_config_hashes = {}
-    config_hashes = {}
-    preserved_configs = set()
-
-    with zipfile.ZipFile(pack_path) as archive:
-        progress(6, "Reading modpack")
+    try:
+        # Phase 1: Acquire & stage everything into TMP before touching existing server files.
+        pack_path = tmp / "pack.zip"
         if SOURCE == "upload":
-            pack = parse_uploaded_archive(archive)
-        elif SOURCE == "modrinth":
-            pack = parse_modrinth(archive)
+            progress(2, "Reading uploaded modpack")
+            upload_src = safe_dest(UPLOAD_ARCHIVE)
+            if not upload_src.is_file():
+                raise InstallError(f"uploaded modpack archive {UPLOAD_ARCHIVE} not found")
+            shutil.copyfile(upload_src, pack_path)
         else:
-            pack = parse_curseforge(archive)
-        loader = pack["loader"]
-        log(
-            f"pack targets Minecraft {pack['minecraft'] or 'unknown'}"
-            + (f" with {loader[0]} {loader[1]}" if loader else " without a mod loader")
+            progress(2, "Downloading modpack")
+            pack_allowed = MRPACK_DOWNLOAD_HOSTS if SOURCE == "modrinth" else CURSEFORGE_HOSTS
+            download(
+                PACK_URL,
+                pack_path,
+                {"sha1": PACK_SHA1} if PACK_SHA1 else None,
+                allowed_hosts=pack_allowed,
+            )
+
+        user_edited_configs = set()
+        prev_config_hashes = {}
+        config_hashes = {}
+        preserved_configs = set()
+
+        with zipfile.ZipFile(pack_path) as archive:
+            progress(6, "Reading modpack")
+            if SOURCE == "upload":
+                pack = parse_uploaded_archive(archive)
+            elif SOURCE == "modrinth":
+                pack = parse_modrinth(archive)
+            else:
+                pack = parse_curseforge(archive)
+            loader = pack["loader"]
+            log(
+                f"pack targets Minecraft {pack['minecraft'] or 'unknown'}"
+                + (f" with {loader[0]} {loader[1]}" if loader else " without a mod loader")
+            )
+            for name in pack["client_skipped"]:
+                log(f"skipping client-only file {name}")
+
+            progress(10, "Downloading files")
+            stage_files(pack["files"])
+
+            loader_plan = None
+            if loader:
+                progress(72, f"Staging {loader[0]}")
+                loader_plan = prepare_loader(loader[0], loader[1], pack["minecraft"])
+
+            # Phase 2: All downloads and verifications succeeded; swap staged files onto ROOT.
+            if INSTALL_MODE == "wipe":
+                progress(76, "Wiping previous server files")
+                wipe_server_root()
+            else:
+                progress(76, "Replacing previous installation")
+                user_edited_configs, prev_config_hashes = detect_user_edited_configs(previous)
+                # Invalidate the old marker before mutating files so an interrupted swap
+                # never leaves a broken server claiming the previous modpack is still intact.
+                marker_dest = safe_dest(MARKER.name, allow_leaf_symlink=True)
+                if marker_dest.is_file() and not marker_dest.is_symlink():
+                    shutil.copyfile(marker_dest, tmp / "previous-marker.json")
+                remove_path(marker_dest)
+                remove_previous_install(previous)
+
+            protected_decided = {}
+            datapacks_placed = move_staged(
+                protected_decided,
+                user_edited_configs=user_edited_configs,
+                config_hashes=config_hashes,
+                preserved_configs=preserved_configs,
+            )
+
+            progress(80, "Applying overrides")
+            override_paths = set()
+            managed = apply_overrides(
+                archive,
+                pack["overrides"],
+                override_paths,
+                protected_decided,
+                user_edited_configs=user_edited_configs,
+                config_hashes=config_hashes,
+                preserved_configs=preserved_configs,
+            )
+
+        for rel_str in user_edited_configs:
+            if rel_str not in config_hashes and rel_str in prev_config_hashes:
+                try:
+                    if safe_dest(rel_str).is_file():
+                        config_hashes[rel_str] = prev_config_hashes[rel_str]
+                except InstallError:
+                    pass
+
+        if loader_plan:
+            progress(84, f"Installing {loader_plan['loader']}")
+            apply_loader(loader_plan)
+
+        progress(95, "Removing client-only mods")
+        removed = remove_client_only_mods()
+
+        if ACCEPT_EULA:
+            atomic_write_text("eula.txt", "eula=true\n")
+
+        write_missing_file(pack["missing"])
+        pack_display_name = (
+            PACK_NAME
+            if (PACK_NAME and (SOURCE != "upload" or PACK_NAME != "Modpack"))
+            else (pack["name"] or "Uploaded Modpack")
         )
-        for name in pack["client_skipped"]:
-            log(f"skipping client-only file {name}")
+        marker = {
+            "source": SOURCE,
+            "project_id": PROJECT_ID or ("upload" if SOURCE == "upload" else ""),
+            "version_id": VERSION_ID or (pack["version"] if SOURCE == "upload" else ""),
+            "name": pack_display_name,
+            "version_name": VERSION_NAME or pack["version"],
+            "icon_url": ICON_URL or None,
+            "minecraft_version": pack["minecraft"] or None,
+            "loader": loader[0] if loader else None,
+            "loader_version": loader[1] if loader else None,
+            "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "managed": sorted(set(managed) | {"mods"}),
+            "datapacks": sorted(datapacks_placed),
+            "removed_client_mods": removed,
+            "missing_files": [item["file"] for item in pack["missing"]],
+            "missing_file_details": [
+                {
+                    "file": item["file"],
+                    "project_id": item["project_id"],
+                    "file_id": item["file_id"],
+                    "url": item["url"],
+                    "sha1": item["sha1"],
+                    "fingerprint": item["fingerprint"],
+                }
+                for item in pack["missing"]
+            ],
+            "managed_config_hashes": dict(sorted(config_hashes.items())),
+            "preserved_configs": sorted(preserved_configs),
+            "files": tracked_mod_files(pack["files"], override_paths),
+        }
+        atomic_write_text(MARKER.name, json.dumps(marker, indent=2) + "\n")
 
-        progress(10, "Downloading files")
-        stage_files(pack["files"])
+        if SOURCE == "upload":
+            remove_path(safe_dest(UPLOAD_ARCHIVE, allow_leaf_symlink=True))
 
-        loader_plan = None
-        if loader:
-            progress(72, f"Staging {loader[0]}")
-            loader_plan = prepare_loader(loader[0], loader[1], pack["minecraft"])
-
-        # Phase 2: All downloads and verifications succeeded; swap staged files onto ROOT.
-        if INSTALL_MODE == "wipe":
-            progress(76, "Wiping previous server files")
-            wipe_server_root()
-        else:
-            progress(76, "Replacing previous installation")
-            user_edited_configs, prev_config_hashes = detect_user_edited_configs(previous)
-            # Invalidate the old marker before mutating files so an interrupted swap
-            # never leaves a broken server claiming the previous modpack is still intact.
-            marker_dest = safe_dest(MARKER.name, allow_leaf_symlink=True)
-            if marker_dest.is_file() and not marker_dest.is_symlink():
-                shutil.copyfile(marker_dest, TMP / "previous-marker.json")
-            remove_path(marker_dest)
-            remove_previous_install(previous)
-
-        protected_decided = {}
-        datapacks_placed = move_staged(
-            protected_decided,
-            user_edited_configs=user_edited_configs,
-            config_hashes=config_hashes,
-            preserved_configs=preserved_configs,
-        )
-
-        progress(80, "Applying overrides")
-        override_paths = set()
-        managed = apply_overrides(
-            archive,
-            pack["overrides"],
-            override_paths,
-            protected_decided,
-            user_edited_configs=user_edited_configs,
-            config_hashes=config_hashes,
-            preserved_configs=preserved_configs,
-        )
-
-    for rel_str in user_edited_configs:
-        if rel_str not in config_hashes and rel_str in prev_config_hashes:
-            try:
-                if safe_dest(rel_str).is_file():
-                    config_hashes[rel_str] = prev_config_hashes[rel_str]
-            except InstallError:
-                pass
-
-    if loader_plan:
-        progress(84, f"Installing {loader_plan['loader']}")
-        apply_loader(loader_plan)
-
-    progress(95, "Removing client-only mods")
-    removed = remove_client_only_mods()
-
-    if ACCEPT_EULA:
-        atomic_write_text("eula.txt", "eula=true\n")
-
-    write_missing_file(pack["missing"])
-    pack_display_name = (
-        PACK_NAME
-        if (PACK_NAME and (SOURCE != "upload" or PACK_NAME != "Modpack"))
-        else (pack["name"] or "Uploaded Modpack")
-    )
-    marker = {
-        "source": SOURCE,
-        "project_id": PROJECT_ID or ("upload" if SOURCE == "upload" else ""),
-        "version_id": VERSION_ID or (pack["version"] if SOURCE == "upload" else ""),
-        "name": pack_display_name,
-        "version_name": VERSION_NAME or pack["version"],
-        "icon_url": ICON_URL or None,
-        "minecraft_version": pack["minecraft"] or None,
-        "loader": loader[0] if loader else None,
-        "loader_version": loader[1] if loader else None,
-        "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "managed": sorted(set(managed) | {"mods"}),
-        "datapacks": sorted(datapacks_placed),
-        "removed_client_mods": removed,
-        "missing_files": [item["file"] for item in pack["missing"]],
-        "missing_file_details": [
-            {
-                "file": item["file"],
-                "project_id": item["project_id"],
-                "file_id": item["file_id"],
-                "url": item["url"],
-                "sha1": item["sha1"],
-                "fingerprint": item["fingerprint"],
-            }
-            for item in pack["missing"]
-        ],
-        "managed_config_hashes": dict(sorted(config_hashes.items())),
-        "preserved_configs": sorted(preserved_configs),
-        "files": tracked_mod_files(pack["files"], override_paths),
-    }
-    atomic_write_text(MARKER.name, json.dumps(marker, indent=2) + "\n")
-
-    if SOURCE == "upload":
-        remove_path(safe_dest(UPLOAD_ARCHIVE, allow_leaf_symlink=True))
-
-    remove_path(TMP)
-    progress(100, "Done")
-    if pack["missing"]:
-        log(f"WARNING: {len(pack['missing'])} file(s) must be downloaded manually, see {MISSING_FILE.name}")
-    log(f"installed {marker['name']} {marker['version_name']} ({len(pack['files'])} files)")
+        progress(100, "Done")
+        if pack["missing"]:
+            log(f"WARNING: {len(pack['missing'])} file(s) must be downloaded manually, see {MISSING_FILE.name}")
+        log(f"installed {marker['name']} {marker['version_name']} ({len(pack['files'])} files)")
+    finally:
+        cleanup_tmp()
 
 
 if __name__ == "__main__":
@@ -1965,10 +2141,12 @@ if __name__ == "__main__":
     except InstallError as err:
         log(f"installation failed: {err}")
         report_failure(str(err))
-        remove_path(TMP)
+        cleanup_tmp(remove_workdir=True)
         sys.exit(1)
     except Exception as err:  # noqa: BLE001 - surface anything unexpected in the console
         log(f"installation failed unexpectedly: {err!r}")
         report_failure(f"unexpected error: {err}")
-        remove_path(TMP)
+        cleanup_tmp(remove_workdir=True)
         sys.exit(1)
+    else:
+        cleanup_tmp(remove_workdir=True)

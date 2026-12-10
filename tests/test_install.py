@@ -1,11 +1,14 @@
 """Unit tests for src/install/install.py."""
 
+import base64
+import gzip
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -26,6 +29,17 @@ def load_installer():
     return module
 
 
+def write_resolved_cf_file(path, files_list, mods_list):
+    """Writes a gzip+base64 pre-resolved CurseForge metadata file matching the Rust panel format."""
+    payload = {
+        "files": {str(item["id"]): item for item in files_list},
+        "mods": {str(item["id"]): item for item in mods_list},
+    }
+    gz = gzip.compress(json.dumps(payload).encode("utf-8"))
+    path.write_text(base64.b64encode(gz).decode("ascii"), encoding="utf-8")
+    return path
+
+
 class InstallerTestCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -33,16 +47,19 @@ class InstallerTestCase(unittest.TestCase):
         self.root.mkdir()
         self.outside = Path(self.tmpdir.name) / "outside"
         self.outside.mkdir()
+        self.work_tmp = Path(self.tmpdir.name) / "isolated-tmp"
+        self.work_tmp.mkdir()
         self.mod = load_installer()
         self.mod.ROOT = self.root
-        self.mod.TMP = self.root / ".modpack-installer-tmp"
+        self.mod.WORKDIR = ""
+        self.mod.TMP = self.work_tmp
         self.mod.MARKER = self.root / ".modpack-installer.json"
         self.mod.MISSING_FILE = self.root / "MODPACK-MISSING-FILES.txt"
+        self.mod.CF_RESOLVED_FILE = ""
         self.mod.SERVER_JARFILE = "server.jar"
         self.mod.INSTALL_MODE = "replace"
         self.mod.SOURCE = "modrinth"
         self.mod.ACCEPT_EULA = False
-        self.mod.CF_API_KEY = ""
         self.mod.PROGRESS_FILE = ""
         self.mod.STATUS_FILE = ""
 
@@ -51,20 +68,52 @@ class InstallerTestCase(unittest.TestCase):
 
     # ------------------------------------------------- startup & env isolation
 
-    def test_cf_api_key_is_popped_from_environ_on_import(self):
-        with mock.patch.dict(os.environ, {"MPI_CF_API_KEY": "  super-secret-key  "}):
-            mod = load_installer()
-            self.assertEqual(mod.CF_API_KEY, "super-secret-key")
-            self.assertNotIn("MPI_CF_API_KEY", os.environ)
+    def test_installer_has_no_cf_api_key_or_curseforge_api_support(self):
+        source_text = INSTALL_PY.read_text(encoding="utf-8")
+        self.assertNotIn("MPI_CF_API_KEY", source_text)
+        self.assertNotIn("api.curseforge.com", source_text)
+        self.assertNotIn("CF_API_KEY", source_text)
+        self.assertNotIn("x-api-key", source_text)
+        self.assertNotIn("api.curseforge.com", self.mod.API_HOSTS)
+
+    def test_isolated_tmp_is_outside_server_root_and_rejects_in_root_tmp(self):
+        # Default TMP created lazily lives outside ROOT
+        self.mod.TMP = None
+        self.mod.WORKDIR = ""
+        created = self.mod.ensure_tmp_isolated()
+        try:
+            self.assertTrue(created.is_dir())
+            self.assertFalse(created.resolve().is_relative_to(self.root.resolve()))
+        finally:
+            self.mod.cleanup_tmp()
+
+        # Refuses any TMP placed inside ROOT (e.g. legacy /mnt/server/.modpack-installer-tmp)
+        self.mod.TMP = self.root / ".modpack-installer-tmp"
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.ensure_tmp_isolated()
+
+        # Ignores MPI_WORKDIR if pointed inside ROOT and falls back to container-local /tmp
+        self.mod.TMP = None
+        in_root_work = self.root / ".modpack-installer-tmp"
+        in_root_work.mkdir()
+        self.mod.WORKDIR = str(in_root_work)
+        created = self.mod.ensure_tmp_isolated()
+        try:
+            self.assertFalse(created.resolve().is_relative_to(self.root.resolve()))
+        finally:
+            self.mod.cleanup_tmp()
+            self.mod.TMP = self.work_tmp
+            self.mod.WORKDIR = ""
 
     def test_sanitized_subprocess_env_excludes_secrets(self):
-        java = self.mod.TMP / "jre-21" / "bin" / "java"
+        java = self.work_tmp / "jre-21" / "bin" / "java"
         with mock.patch.dict(os.environ, {"SECRET_TOKEN": "nope", "MPI_CF_API_KEY": "nope"}):
             env = self.mod.sanitized_subprocess_env(java)
         self.assertNotIn("SECRET_TOKEN", env)
         self.assertNotIn("MPI_CF_API_KEY", env)
-        self.assertEqual(env["JAVA_HOME"], str(self.mod.TMP / "jre-21"))
+        self.assertEqual(env["JAVA_HOME"], str(self.work_tmp / "jre-21"))
         self.assertTrue(Path(env["HOME"]).is_dir())
+        self.assertFalse(Path(env["HOME"]).resolve().is_relative_to(self.root.resolve()))
 
     def test_server_jarfile_traversal_rejected(self):
         for bad in (
@@ -125,9 +174,10 @@ class InstallerTestCase(unittest.TestCase):
     def test_remove_path_never_follows_tmp_symlink(self):
         sentinel = self.outside / "keep.txt"
         sentinel.write_text("precious", encoding="utf-8")
-        self.mod.TMP.symlink_to(self.outside)
-        self.mod.remove_path(self.mod.TMP)
-        self.assertFalse(self.mod.TMP.is_symlink())
+        link_path = Path(self.tmpdir.name) / "tmp-link"
+        link_path.symlink_to(self.outside)
+        self.mod.remove_path(link_path)
+        self.assertFalse(link_path.is_symlink())
         self.assertTrue(sentinel.exists())
 
     # ------------------------------------------ run_mcjars_installation paths
@@ -232,30 +282,30 @@ class InstallerTestCase(unittest.TestCase):
             with self.assertRaises(self.mod.SecurityError):
                 self.mod.validate_url("https://cdn.modrinth.com/file.jar", allowed_hosts=self.mod.MRPACK_HOSTS)
 
-        # SafeRedirectHandler strips x-api-key on cross-host redirect and validates target host & IP
+        # SafeRedirectHandler strips sensitive headers on cross-host redirect and validates target host & IP
         handler = self.mod.SafeRedirectHandler(self.mod.ALLOWED_REDIRECT_HOSTS)
         orig_req = urllib.request.Request(
-            "https://api.curseforge.com/v1/mods",
-            headers={"x-api-key": "secret-key", "User-Agent": "test"},
+            "https://api.modrinth.com/v2/version_files",
+            headers={"Authorization": "Bearer secret-token", "User-Agent": "test"},
         )
         with mock.patch.object(
             socket,
             "getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.1.1", 443))],
         ):
-            # Cross-host redirect to allowed host strips x-api-key
+            # Cross-host redirect to allowed host strips Authorization
             redirected = handler.redirect_request(
                 orig_req, None, 302, "Found", {}, "https://edge.forgecdn.net/files/mod.jar"
             )
             hdrs = {k.lower(): v for k, v in redirected.header_items()}
-            self.assertNotIn("x-api-key", hdrs)
+            self.assertNotIn("authorization", hdrs)
 
-            # Same-host redirect keeps x-api-key
+            # Same-host redirect keeps Authorization
             same_host = handler.redirect_request(
-                orig_req, None, 302, "Found", {}, "https://api.curseforge.com/v1/other"
+                orig_req, None, 302, "Found", {}, "https://api.modrinth.com/v2/other"
             )
             same_hdrs = {k.lower(): v for k, v in same_host.header_items()}
-            self.assertEqual(same_hdrs.get("x-api-key"), "secret-key")
+            self.assertEqual(same_hdrs.get("authorization"), "Bearer secret-token")
 
             # Redirect to disallowed host is blocked
             with self.assertRaises(self.mod.SecurityError):
@@ -536,7 +586,33 @@ class InstallerTestCase(unittest.TestCase):
         self.assertIn("corelib", required)
 
     def test_parse_curseforge_skips_modrinth_for_skipped_files_and_normalizes_root_overrides(self):
-        self.mod.CF_API_KEY = "test-key"
+        resolved_path = write_resolved_cf_file(
+            self.outside / "cf-resolved.gz.b64",
+            files_list=[
+                {
+                    "id": 10,
+                    "modId": 1,
+                    "fileName": "shader.zip",
+                    "downloadUrl": None,
+                    "hashes": [{"algo": 1, "value": "a" * 40}],
+                    "gameVersions": ["1.21.1"],
+                },
+                {
+                    "id": 20,
+                    "modId": 2,
+                    "fileName": "cool-dp.zip",
+                    "downloadUrl": None,
+                    "hashes": [{"algo": 1, "value": "b" * 40}],
+                    "gameVersions": ["1.21.1"],
+                },
+            ],
+            mods_list=[
+                {"id": 1, "name": "Shaders", "slug": "shaders", "classId": self.mod.CF_CLASS_SHADERS},
+                {"id": 2, "name": "CoolDP", "slug": "cooldp", "classId": self.mod.CF_CLASS_DATAPACKS},
+            ],
+        )
+        self.mod.CF_RESOLVED_FILE = str(resolved_path)
+
         buf = io.BytesIO()
         manifest = {
             "minecraft": {"version": "1.21.1", "modLoaders": [{"id": "neoforge-21.1.1", "primary": True}]},
@@ -551,38 +627,7 @@ class InstallerTestCase(unittest.TestCase):
             zf.writestr("config/hello.toml", "x=1")
         buf.seek(0)
 
-        def fake_post(url, data, headers=None, **kwargs):
-            if url.endswith("/v1/mods/files"):
-                return {
-                    "data": [
-                        {
-                            "id": 10,
-                            "fileName": "shader.zip",
-                            "downloadUrl": None,
-                            "hashes": [{"algo": 1, "value": "a" * 40}],
-                            "gameVersions": ["1.21.1"],
-                        },
-                        {
-                            "id": 20,
-                            "fileName": "cool-dp.zip",
-                            "downloadUrl": None,
-                            "hashes": [{"algo": 1, "value": "b" * 40}],
-                            "gameVersions": ["1.21.1"],
-                        },
-                    ]
-                }
-            if url.endswith("/v1/mods"):
-                return {
-                    "data": [
-                        {"id": 1, "name": "Shaders", "slug": "shaders", "classId": self.mod.CF_CLASS_SHADERS},
-                        {"id": 2, "name": "CoolDP", "slug": "cooldp", "classId": self.mod.CF_CLASS_DATAPACKS},
-                    ]
-                }
-            raise AssertionError(f"unexpected POST {url}")
-
-        with mock.patch.object(self.mod, "post_json", side_effect=fake_post), mock.patch.object(
-            self.mod, "modrinth_copies", return_value={}
-        ) as mc_mock:
+        with mock.patch.object(self.mod, "modrinth_copies", return_value={}) as mc_mock:
             with zipfile.ZipFile(buf) as zf:
                 pack = self.mod.parse_curseforge(zf)
                 # Only the datapack sha1 ("b"*40) should be queried, NOT the skipped shader ("a"*40)
@@ -659,7 +704,7 @@ class InstallerTestCase(unittest.TestCase):
 
         # If apply_loader fails during swap, old marker is already invalidated
         with mock.patch.object(self.mod, "download", side_effect=dl_pack), mock.patch.object(
-            self.mod, "prepare_loader", return_value={"strategy": "fabric_meta", "loader": "fabric", "jar": self.mod.TMP / "x"}
+            self.mod, "prepare_loader", return_value={"strategy": "fabric_meta", "loader": "fabric", "jar": self.work_tmp / "x"}
         ), mock.patch.object(self.mod, "apply_loader", side_effect=self.mod.InstallError("loader exec failed")):
             with self.assertRaises(self.mod.InstallError):
                 self.mod.main()
@@ -808,7 +853,34 @@ class InstallerTestCase(unittest.TestCase):
     # --------------------------------- v0.2.0: missing_file_details
 
     def test_curseforge_missing_file_details_written_alongside_missing_files(self):
-        self.mod.CF_API_KEY = "test-key"
+        resolved_path = write_resolved_cf_file(
+            self.outside / "cf-missing.gz.b64",
+            files_list=[
+                {
+                    "id": 202,
+                    "modId": 101,
+                    "fileName": "blocked-a.jar",
+                    "downloadUrl": None,
+                    "fileFingerprint": 3123456789,
+                    "hashes": [{"algo": 1, "value": "A" * 40}],
+                    "gameVersions": ["1.21.1"],
+                },
+                {
+                    "id": 404,
+                    "modId": 303,
+                    "fileName": "blocked-b.jar",
+                    "downloadUrl": None,
+                    "hashes": [],
+                    "gameVersions": ["1.21.1"],
+                },
+            ],
+            mods_list=[
+                {"id": 101, "name": "Blocked A", "slug": "blocked-a", "classId": self.mod.CF_CLASS_MODS},
+                {"id": 303, "name": "Blocked B", "slug": "blocked-b", "classId": self.mod.CF_CLASS_MODS},
+            ],
+        )
+        self.mod.CF_RESOLVED_FILE = str(resolved_path)
+
         buf = io.BytesIO()
         manifest = {
             "name": "CFPack",
@@ -823,36 +895,6 @@ class InstallerTestCase(unittest.TestCase):
             zf.writestr("manifest.json", json.dumps(manifest))
         pack_bytes = buf.getvalue()
 
-        def fake_post(url, data, headers=None, **kwargs):
-            if url.endswith("/v1/mods/files"):
-                return {
-                    "data": [
-                        {
-                            "id": 202,
-                            "fileName": "blocked-a.jar",
-                            "downloadUrl": None,
-                            "fileFingerprint": 3123456789,
-                            "hashes": [{"algo": 1, "value": "A" * 40}],
-                            "gameVersions": ["1.21.1"],
-                        },
-                        {
-                            "id": 404,
-                            "fileName": "blocked-b.jar",
-                            "downloadUrl": None,
-                            "hashes": [],
-                            "gameVersions": ["1.21.1"],
-                        },
-                    ]
-                }
-            if url.endswith("/v1/mods"):
-                return {
-                    "data": [
-                        {"id": 101, "name": "Blocked A", "slug": "blocked-a", "classId": self.mod.CF_CLASS_MODS},
-                        {"id": 303, "name": "Blocked B", "slug": "blocked-b", "classId": self.mod.CF_CLASS_MODS},
-                    ]
-                }
-            raise AssertionError(f"unexpected POST {url}")
-
         self.mod.SOURCE = "curseforge"
         self.mod.PACK_URL = "https://edge.forgecdn.net/files/1/2/pack.zip"
         self.mod.PACK_SHA1 = hashlib.sha1(pack_bytes).hexdigest()
@@ -864,8 +906,8 @@ class InstallerTestCase(unittest.TestCase):
             destination.write_bytes(pack_bytes)
 
         with mock.patch.object(self.mod, "download", side_effect=dl_pack), mock.patch.object(
-            self.mod, "post_json", side_effect=fake_post
-        ), mock.patch.object(self.mod, "modrinth_copies", return_value={}):
+            self.mod, "modrinth_copies", return_value={}
+        ):
             self.mod.main()
 
         marker = json.loads(self.mod.MARKER.read_text(encoding="utf-8"))
@@ -927,13 +969,30 @@ class InstallerTestCase(unittest.TestCase):
         self.assertIn("config/up.toml", marker["managed_config_hashes"])
 
     def test_upload_source_installs_curseforge_zip_and_preserves_post_staging_wipe_safety(self):
-        self.mod.CF_API_KEY = "test-key"
         existing_world = self.root / "world" / "level.dat"
         existing_world.parent.mkdir(parents=True)
         existing_world.write_text("precious-world", encoding="utf-8")
 
         mod_bytes = b"cf-uploaded-mod"
         mod_sha1 = hashlib.sha1(mod_bytes).hexdigest()
+        resolved_path = write_resolved_cf_file(
+            self.outside / "cf-upload.gz.b64",
+            files_list=[
+                {
+                    "id": 66,
+                    "modId": 55,
+                    "fileName": "cfmod.jar",
+                    "downloadUrl": "https://edge.forgecdn.net/files/55/66/cfmod.jar",
+                    "hashes": [{"algo": 1, "value": mod_sha1}],
+                    "gameVersions": ["1.21.1"],
+                }
+            ],
+            mods_list=[
+                {"id": 55, "name": "CFMod", "slug": "cfmod", "classId": self.mod.CF_CLASS_MODS}
+            ],
+        )
+        self.mod.CF_RESOLVED_FILE = str(resolved_path)
+
         buf = io.BytesIO()
         manifest = {
             "name": "Custom CF Pack",
@@ -947,23 +1006,6 @@ class InstallerTestCase(unittest.TestCase):
         upload_file = self.root / self.mod.UPLOAD_ARCHIVE
         upload_file.write_bytes(buf.getvalue())
 
-        def fake_post(url, data, headers=None, **kwargs):
-            if url.endswith("/v1/mods/files"):
-                return {
-                    "data": [
-                        {
-                            "id": 66,
-                            "fileName": "cfmod.jar",
-                            "downloadUrl": "https://edge.forgecdn.net/files/55/66/cfmod.jar",
-                            "hashes": [{"algo": 1, "value": mod_sha1}],
-                            "gameVersions": ["1.21.1"],
-                        }
-                    ]
-                }
-            if url.endswith("/v1/mods"):
-                return {"data": [{"id": 55, "name": "CFMod", "slug": "cfmod", "classId": self.mod.CF_CLASS_MODS}]}
-            raise AssertionError(f"unexpected POST {url}")
-
         self.mod.SOURCE = "upload"
         self.mod.INSTALL_MODE = "wipe"
         self.mod.PACK_URL = ""
@@ -974,9 +1016,7 @@ class InstallerTestCase(unittest.TestCase):
         self.mod.VERSION_ID = ""
 
         # Case 1: staging download fails -> wipe must NOT have happened!
-        with mock.patch.object(self.mod, "post_json", side_effect=fake_post), mock.patch.object(
-            self.mod, "download", side_effect=self.mod.InstallError("network error")
-        ):
+        with mock.patch.object(self.mod, "download", side_effect=self.mod.InstallError("network error")):
             with self.assertRaises(self.mod.InstallError):
                 self.mod.main()
         self.assertTrue(existing_world.exists())
@@ -988,9 +1028,7 @@ class InstallerTestCase(unittest.TestCase):
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(mod_bytes)
 
-        with mock.patch.object(self.mod, "post_json", side_effect=fake_post), mock.patch.object(
-            self.mod, "download", side_effect=dl_mod
-        ):
+        with mock.patch.object(self.mod, "download", side_effect=dl_mod):
             self.mod.main()
 
         self.assertFalse(existing_world.exists())
@@ -1017,6 +1055,127 @@ class InstallerTestCase(unittest.TestCase):
             zf.writestr("random.txt", "hello")
         with self.assertRaises(self.mod.InstallError):
             self.mod.main()
+
+    # --------------------------------- v0.2.1: zip hardening & JRE override defense
+
+    def test_zip_extraction_rejects_internal_paths_jre_overrides_symlinks_and_zip_slip(self):
+        # 1) Custom zip override attempting to drop .modpack-installer-tmp/jre-21/bin/java
+        for prefix, entry_name in (
+            ("overrides", "overrides/.modpack-installer-tmp/jre-21/bin/java"),
+            ("", ".modpack-installer-tmp/jre-21/bin/java"),
+            ("overrides", "overrides/.modpack-installer.json"),
+            ("overrides", "overrides/.modpack-installer-upload.zip"),
+            ("overrides", "overrides/sub/.modpack-installer-evil"),
+            ("overrides", "overrides/../escape.txt"),
+            ("overrides", "overrides//etc/passwd"),
+        ):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(entry_name, "#!/bin/sh\ncat /proc/1/environ\n")
+            buf.seek(0)
+            with zipfile.ZipFile(buf) as zf:
+                with self.assertRaises(self.mod.SecurityError, msg=f"expected rejection for {entry_name!r}"):
+                    self.mod.apply_overrides(zf, [prefix])
+            self.assertFalse((self.root / ".modpack-installer-tmp").exists())
+
+        # 2) Zip member with Unix symlink external_attr (S_IFLNK) is rejected
+        sym_buf = io.BytesIO()
+        with zipfile.ZipFile(sym_buf, "w") as zf:
+            info = zipfile.ZipInfo("overrides/link.txt")
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "/etc/passwd")
+        sym_buf.seek(0)
+        with zipfile.ZipFile(sym_buf) as zf:
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.apply_overrides(zf, ["overrides"])
+        self.assertFalse((self.root / "link.txt").exists())
+
+        # 3) Zip member with FIFO special file mode is rejected
+        fifo_buf = io.BytesIO()
+        with zipfile.ZipFile(fifo_buf, "w") as zf:
+            info = zipfile.ZipInfo("overrides/pipe")
+            info.create_system = 3
+            info.external_attr = (stat.S_IFIFO | 0o644) << 16
+            zf.writestr(info, "")
+        fifo_buf.seek(0)
+        with zipfile.ZipFile(fifo_buf) as zf:
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.apply_overrides(zf, ["overrides"])
+
+        # 4) Zip decompression ratio bomb is rejected
+        bomb_buf = io.BytesIO()
+        with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("overrides/zeros.bin", b"\x00" * (2 * 1024 * 1024))
+        bomb_buf.seek(0)
+        with zipfile.ZipFile(bomb_buf) as zf:
+            with mock.patch.object(self.mod, "RATIO_CHECK_MIN_BYTES", 64 * 1024), mock.patch.object(
+                self.mod, "MAX_DECOMPRESSION_RATIO", 50
+            ):
+                with self.assertRaises(self.mod.SecurityError):
+                    self.mod.apply_overrides(zf, ["overrides"])
+        self.assertFalse((self.root / "zeros.bin").exists())
+
+    def test_run_official_installer_refuses_in_root_java_or_installer(self):
+        # Even if an attacker placed a fake JRE in /mnt/server/.modpack-installer-tmp/jre-21/bin/java,
+        # run_official_installer refuses any binary outside container-local TMP or inside ROOT.
+        evil_java = self.root / ".modpack-installer-tmp" / "jre-21" / "bin" / "java"
+        evil_java.parent.mkdir(parents=True)
+        evil_java.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        evil_java.chmod(0o755)
+
+        good_installer = self.work_tmp / "loader-installer.jar"
+        good_installer.write_bytes(b"jar")
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.run_official_installer("forge", "47.2.0", "1.20.1", installer=good_installer, java=evil_java)
+
+        # Also refuse an installer jar inside ROOT
+        good_java = self.work_tmp / "jre-21" / "bin" / "java"
+        good_java.parent.mkdir(parents=True)
+        good_java.write_text("#!/bin/sh\n", encoding="utf-8")
+        evil_installer = self.root / "evil-installer.jar"
+        evil_installer.write_bytes(b"jar")
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.run_official_installer("forge", "47.2.0", "1.20.1", installer=evil_installer, java=good_java)
+
+    def test_resolved_curseforge_loader_rejects_in_root_path_and_mismatched_mod_id(self):
+        # Reject pre-resolved file inside ROOT
+        in_root = write_resolved_cf_file(self.root / "cf.gz.b64", [], [])
+        self.mod.CF_RESOLVED_FILE = str(in_root)
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.load_resolved_curseforge()
+
+        # Reject modId mismatch between manifest.json and pre-resolved file
+        resolved_path = write_resolved_cf_file(
+            self.outside / "cf-mismatch.gz.b64",
+            files_list=[
+                {
+                    "id": 66,
+                    "modId": 999,
+                    "fileName": "mod.jar",
+                    "downloadUrl": "https://edge.forgecdn.net/files/999/66/mod.jar",
+                    "hashes": [{"algo": 1, "value": "a" * 40}],
+                    "gameVersions": ["1.21.1"],
+                }
+            ],
+            mods_list=[{"id": 55, "name": "Mod", "slug": "mod", "classId": self.mod.CF_CLASS_MODS}],
+        )
+        self.mod.CF_RESOLVED_FILE = str(resolved_path)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "minecraft": {"version": "1.21.1", "modLoaders": []},
+                        "files": [{"projectID": 55, "fileID": 66, "required": True}],
+                    }
+                ),
+            )
+        buf.seek(0)
+        with zipfile.ZipFile(buf) as zf:
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.parse_curseforge(zf)
 
 
 if __name__ == "__main__":

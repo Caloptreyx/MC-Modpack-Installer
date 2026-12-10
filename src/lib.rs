@@ -14,6 +14,7 @@ mod install;
 mod providers;
 mod routes;
 mod settings;
+mod zip_manifest;
 
 #[derive(Default)]
 pub struct ExtensionStruct;

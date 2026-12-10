@@ -222,10 +222,17 @@ impl Client {
         }
     }
 
-    pub fn curseforge_key(&self) -> Option<&str> {
+    /// Pre-resolves CurseForge manifest entries strictly on the panel backend.
+    pub async fn resolve_curseforge_manifest(
+        &self,
+        manifest_bytes: &[u8],
+    ) -> Result<curseforge::ResolvedCurseforgeData, anyhow::Error> {
         match self {
-            Self::Modrinth => None,
-            Self::Curseforge(key) => Some(key),
+            Self::Modrinth => Err(user_error(
+                "CurseForge manifest resolution is not supported for Modrinth",
+                StatusCode::BAD_REQUEST,
+            )),
+            Self::Curseforge(key) => curseforge::resolve_manifest(Some(key), manifest_bytes).await,
         }
     }
 }

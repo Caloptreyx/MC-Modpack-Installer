@@ -1,8 +1,7 @@
 //! CurseForge Core API client (https://docs.curseforge.com/rest-api/).
 //!
 //! Every request needs the API key configured by an administrator; it never
-//! leaves the backend except for the install container, which needs it to
-//! resolve the files of the pack.
+//! leaves the panel backend.
 
 use super::{
     CACHE_TTL, CLIENT, Category, Filters, GalleryImage, LONG_CACHE_TTL, Loader, ModpackDetails,
@@ -13,8 +12,9 @@ use super::{
 use axum::http::StatusCode;
 use futures_util::{StreamExt, TryStreamExt};
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared::{State, models::Pagination};
+use std::collections::{BTreeMap, BTreeSet};
 
 const API: &str = "https://api.curseforge.com";
 const PLATFORM: &str = "CurseForge";
@@ -145,11 +145,91 @@ struct File {
     is_server_pack: Option<bool>,
 }
 
-#[derive(Deserialize)]
-struct FileHash {
-    value: String,
-    algo: i64,
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct FileHash {
+    pub value: String,
+    pub algo: i64,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchFile {
+    id: i64,
+    mod_id: i64,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    hashes: Vec<FileHash>,
+    download_url: Option<String>,
+    #[serde(default)]
+    game_versions: Vec<String>,
+    #[serde(default)]
+    file_fingerprint: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchMod {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    slug: String,
+    class_id: Option<i64>,
+}
+
+/// Minimal non-secret CurseForge file metadata pre-resolved on the panel backend
+/// and passed to the install container so `MPI_CF_API_KEY` never leaves the panel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedCfFile {
+    pub id: i64,
+    pub mod_id: i64,
+    pub file_name: String,
+    pub download_url: Option<String>,
+    pub hashes: Vec<FileHash>,
+    pub game_versions: Vec<String>,
+    pub file_fingerprint: Option<u64>,
+}
+
+/// Minimal non-secret CurseForge mod metadata pre-resolved on the panel backend.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedCfMod {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub class_id: Option<i64>,
+}
+
+/// Pre-resolved CurseForge lookup tables passed into the install container without any API key.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedCurseforgeData {
+    pub files: BTreeMap<String, ResolvedCfFile>,
+    pub mods: BTreeMap<String, ResolvedCfMod>,
+}
+
+#[derive(Deserialize)]
+struct CfManifest {
+    #[serde(default)]
+    files: Vec<CfManifestFile>,
+}
+
+fn default_required() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CfManifestFile {
+    #[serde(rename = "projectID")]
+    project_id: i64,
+    #[serde(rename = "fileID")]
+    file_id: i64,
+    #[serde(default = "default_required")]
+    required: bool,
+}
+
+const BATCH_LOOKUP_SIZE: usize = 500;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +253,13 @@ pub fn api_key_header(key: &str) -> Result<HeaderValue, anyhow::Error> {
 fn request(key: &str, path: &str) -> Result<reqwest::RequestBuilder, anyhow::Error> {
     Ok(CLIENT
         .get(format!("{API}{path}"))
+        .header("x-api-key", api_key_header(key)?)
+        .header("Accept", "application/json"))
+}
+
+fn post_request(key: &str, path: &str) -> Result<reqwest::RequestBuilder, anyhow::Error> {
+    Ok(CLIENT
+        .post(format!("{API}{path}"))
         .header("x-api-key", api_key_header(key)?)
         .header("Accept", "application/json"))
 }
@@ -614,6 +701,147 @@ pub async fn pack_file(key: &str, project_id: &str, version_id: &str) -> Result<
     })
 }
 
+/// Parses required `(projectID, fileID)` entries from a CurseForge `manifest.json`,
+/// returning deduplicated, sorted `(file_ids, mod_ids)` plus the original `(project_id, file_id)` pairs.
+pub fn parse_manifest_ids(
+    manifest_bytes: &[u8],
+) -> Result<(Vec<i64>, Vec<i64>, Vec<(i64, i64)>), anyhow::Error> {
+    let manifest: CfManifest = serde_json::from_slice(manifest_bytes).map_err(|_| {
+        user_error(
+            "could not parse manifest.json in the modpack archive",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+
+    let mut file_ids = BTreeSet::new();
+    let mut mod_ids = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for entry in manifest.files {
+        if !entry.required {
+            continue;
+        }
+        if entry.project_id <= 0 || entry.file_id <= 0 {
+            return Err(user_error(
+                "manifest.json contains an invalid CurseForge projectID or fileID",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        file_ids.insert(entry.file_id);
+        mod_ids.insert(entry.project_id);
+        pairs.push((entry.project_id, entry.file_id));
+        if file_ids.len() as i64 > MAX_FILES || mod_ids.len() as i64 > MAX_FILES {
+            return Err(user_error(
+                format!("modpack manifest exceeds the maximum of {MAX_FILES} CurseForge files"),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    }
+
+    Ok((
+        file_ids.into_iter().collect(),
+        mod_ids.into_iter().collect(),
+        pairs,
+    ))
+}
+
+fn sanitize_batch_file(file: BatchFile) -> ResolvedCfFile {
+    let download_url = file
+        .download_url
+        .filter(|url| is_https_url_on(url, PACK_HOSTS));
+    let hashes = file
+        .hashes
+        .into_iter()
+        .filter(|hash| matches!(hash.algo, 1 | 2) && !hash.value.trim().is_empty())
+        .map(|hash| FileHash {
+            algo: hash.algo,
+            value: hash.value.trim().to_ascii_lowercase(),
+        })
+        .collect();
+    ResolvedCfFile {
+        id: file.id,
+        mod_id: file.mod_id,
+        file_name: file.file_name,
+        download_url,
+        hashes,
+        game_versions: file.game_versions,
+        file_fingerprint: file.file_fingerprint,
+    }
+}
+
+/// Resolves all required CurseForge file and mod records referenced by `manifest.json`
+/// strictly on the panel backend so the CurseForge API key never enters the install container.
+pub async fn resolve_manifest(
+    key: Option<&str>,
+    manifest_bytes: &[u8],
+) -> Result<ResolvedCurseforgeData, anyhow::Error> {
+    let (file_ids, mod_ids, pairs) = parse_manifest_ids(manifest_bytes)?;
+    if file_ids.is_empty() {
+        return Ok(ResolvedCurseforgeData::default());
+    }
+
+    let key = key.filter(|k| !k.is_empty()).ok_or_else(|| {
+        user_error(
+            "CurseForge is not available, ask an administrator to configure a CurseForge API key",
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    })?;
+
+    let files_fut = async {
+        let mut resolved = BTreeMap::new();
+        for batch in file_ids.chunks(BATCH_LOOKUP_SIZE) {
+            let body = serde_json::json!({ "fileIds": batch });
+            let response: Envelope<Vec<BatchFile>> =
+                fetch_json(post_request(key, "/v1/mods/files")?.json(&body), PLATFORM).await?;
+            for file in response.data {
+                let sanitized = sanitize_batch_file(file);
+                resolved.insert(sanitized.id.to_string(), sanitized);
+            }
+        }
+        Ok::<_, anyhow::Error>(resolved)
+    };
+
+    let mods_fut = async {
+        let mut resolved = BTreeMap::new();
+        for batch in mod_ids.chunks(BATCH_LOOKUP_SIZE) {
+            let body = serde_json::json!({ "modIds": batch, "filterPcOnly": false });
+            let response: Envelope<Vec<BatchMod>> =
+                fetch_json(post_request(key, "/v1/mods")?.json(&body), PLATFORM).await?;
+            for m in response.data {
+                resolved.insert(
+                    m.id.to_string(),
+                    ResolvedCfMod {
+                        id: m.id,
+                        name: m.name,
+                        slug: m.slug,
+                        class_id: m.class_id,
+                    },
+                );
+            }
+        }
+        Ok::<_, anyhow::Error>(resolved)
+    };
+
+    let (files, mods) = tokio::try_join!(files_fut, mods_fut)?;
+
+    // Fail fast on the panel if any required file could not be resolved by CurseForge.
+    for (project_id, file_id) in pairs {
+        if !files.contains_key(&file_id.to_string()) {
+            let mod_name = mods
+                .get(&project_id.to_string())
+                .map(|m| m.name.as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("project {project_id}"));
+            return Err(user_error(
+                format!("CurseForge file {file_id} of {mod_name} could not be resolved"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ));
+        }
+    }
+
+    Ok(ResolvedCurseforgeData { files, mods })
+}
+
 /// Checks an API key against CurseForge without touching the stored settings.
 pub async fn verify_key(key: &str) -> Result<(), anyhow::Error> {
     let response = CLIENT
@@ -685,5 +913,69 @@ mod tests {
         assert!(parse_id("1234").is_ok());
         assert!(parse_id("0").is_err());
         assert!(parse_id("../1").is_err());
+    }
+
+    #[test]
+    fn manifest_ids_deduplicate_skip_optional_and_reject_invalid() {
+        let raw = br#"{
+            "files": [
+                {"projectID": 200, "fileID": 20, "required": true},
+                {"projectID": 100, "fileID": 10},
+                {"projectID": 100, "fileID": 10, "required": true},
+                {"projectID": 300, "fileID": 30, "required": false}
+            ]
+        }"#;
+        let (file_ids, mod_ids, pairs) = parse_manifest_ids(raw).unwrap();
+        assert_eq!(file_ids, [10, 20]);
+        assert_eq!(mod_ids, [100, 200]);
+        assert_eq!(pairs, [(200, 20), (100, 10), (100, 10)]);
+
+        assert!(parse_manifest_ids(br#"{"files":[{"projectID":0,"fileID":1}]}"#).is_err());
+        assert!(parse_manifest_ids(br#"{"files":[{"projectID":1,"fileID":-5}]}"#).is_err());
+        assert!(parse_manifest_ids(b"not-json").is_err());
+    }
+
+    #[test]
+    fn sanitize_batch_file_drops_non_cdn_urls_and_unknown_hashes() {
+        let safe = sanitize_batch_file(BatchFile {
+            id: 42,
+            mod_id: 7,
+            file_name: "mod.jar".into(),
+            hashes: vec![
+                FileHash {
+                    algo: 1,
+                    value: "  ABCDEF  ".into(),
+                },
+                FileHash {
+                    algo: 99,
+                    value: "ignored".into(),
+                },
+            ],
+            download_url: Some("https://edge.forgecdn.net/files/1/2/mod.jar".into()),
+            game_versions: vec!["1.21.1".into()],
+            file_fingerprint: Some(12345),
+        });
+        assert_eq!(
+            safe.download_url.as_deref(),
+            Some("https://edge.forgecdn.net/files/1/2/mod.jar")
+        );
+        assert_eq!(
+            safe.hashes,
+            vec![FileHash {
+                algo: 1,
+                value: "abcdef".into(),
+            }]
+        );
+
+        let evil = sanitize_batch_file(BatchFile {
+            id: 43,
+            mod_id: 7,
+            file_name: "evil.jar".into(),
+            hashes: vec![],
+            download_url: Some("https://attacker.example/evil.jar".into()),
+            game_versions: vec![],
+            file_fingerprint: None,
+        });
+        assert_eq!(evil.download_url, None);
     }
 }

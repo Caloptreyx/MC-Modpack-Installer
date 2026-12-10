@@ -2,7 +2,7 @@
 name = "dev_caloptreyx_modpacks"
 description = "Browse and install Minecraft modpacks from Modrinth and CurseForge."
 authors = ["Caloptreyx"]
-version = "0.2.0"
+version = "0.2.1"
 edition = { workspace = true }
 
 [dependencies]
@@ -26,4 +26,7 @@ tokio = { workspace = true }
 regex = { workspace = true }
 # panel 1.2.10 dropped `url` from its workspace dependencies; 2.5 is in every panel's lockfile
 url = "2.5"
+flate2 = "1"
+base64 = { workspace = true }
+tempfile = { workspace = true }
 futures-util = { workspace = true }

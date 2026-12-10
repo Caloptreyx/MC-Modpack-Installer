@@ -5,6 +5,10 @@ mod post {
     use crate::{
         install::{InstallMode, ScriptOptions, ScriptSource, UPLOAD_ARCHIVE},
         providers::{Client, ModpackSource, Provider},
+        zip_manifest::{
+            ExtractedManifest, MAX_ARCHIVE_BYTES, ManifestLookup, extract_manifest_from_reader,
+            fetch_remote_curseforge_manifest,
+        },
     };
     use axum::http::StatusCode;
     use garde::Validate;
@@ -18,6 +22,7 @@ mod post {
         },
         response::{ApiResponse, ApiResponseResult},
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use utoipa::ToSchema;
 
     /// Only active transitional operations block starting a new install; a server
@@ -228,6 +233,16 @@ mod post {
                 }
 
                 let pack = client.pack_file(&project, &version_id).await?;
+                let curseforge_resolved = if provider == Provider::Curseforge {
+                    let manifest_bytes = fetch_remote_curseforge_manifest(
+                        &pack.url,
+                        crate::providers::curseforge::PACK_HOSTS,
+                    )
+                    .await?;
+                    Some(client.resolve_curseforge_manifest(&manifest_bytes).await?)
+                } else {
+                    None
+                };
                 let script = crate::install::script(ScriptOptions {
                     source: ScriptSource::Platform {
                         provider,
@@ -237,10 +252,10 @@ mod post {
                     },
                     mode: data.mode,
                     accept_eula: data.accept_eula,
-                    curseforge_key: client.curseforge_key(),
+                    curseforge_resolved: curseforge_resolved.as_ref(),
                     excluded_mods: &settings.excluded_mods,
                     image: &settings.installer_image,
-                });
+                })?;
                 (script, project.id, version_id, project.name, pack.version_name)
             }
             ValidatedInstallTarget::Upload {
@@ -260,7 +275,7 @@ mod post {
                     .await?
                     .api_client(&state.database)
                     .await?
-                    .ignoring(ignored.unwrap_or_default());
+                    .ignoring(ignored.clone().unwrap_or_default());
 
                 let stat = match wings
                     .post_servers_server_files_stat(
@@ -277,14 +292,76 @@ mod post {
                     Err(err) => return Err(err.into()),
                 };
 
-                let found = stat
+                let Some(entry) = stat
                     .into_iter()
-                    .any(|entry| entry.name == UPLOAD_ARCHIVE && entry.file && !entry.directory && entry.size > 0);
-                if !found {
+                    .find(|entry| entry.name == UPLOAD_ARCHIVE && entry.file && !entry.directory && entry.size > 0)
+                else {
                     return ApiResponse::error("uploaded modpack archive not found in server root")
                         .with_status(StatusCode::BAD_REQUEST)
                         .ok();
+                };
+                if entry.size > MAX_ARCHIVE_BYTES {
+                    return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
+                        .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .ok();
                 }
+
+                // Stream the uploaded archive from Wings into a bounded tempfile on the panel
+                // to inspect its manifest and pre-resolve any CurseForge file IDs without ever
+                // passing the CurseForge API key into the install container.
+                let reader = match wings
+                    .get_servers_server_files_contents(
+                        server.uuid,
+                        &wings_api::servers_server_files_contents::get::Query {
+                            file: Some(UPLOAD_ARCHIVE.into()),
+                            max_size: Some(MAX_ARCHIVE_BYTES),
+                            ignored,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(reader) => reader,
+                    Err(wings_api::client::ApiHttpError::Http(StatusCode::NOT_FOUND, _)) => {
+                        return ApiResponse::error("uploaded modpack archive not found in server root")
+                            .with_status(StatusCode::BAD_REQUEST)
+                            .ok();
+                    }
+                    Err(wings_api::client::ApiHttpError::Http(StatusCode::PAYLOAD_TOO_LARGE, _)) => {
+                        return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
+                            .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .ok();
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+
+                let std_file = tempfile::tempfile()?;
+                let mut async_file = tokio::fs::File::from_std(std_file);
+                let mut limited = reader.take(MAX_ARCHIVE_BYTES + 1);
+                let copied = tokio::io::copy(&mut limited, &mut async_file).await?;
+                if copied > MAX_ARCHIVE_BYTES {
+                    return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
+                        .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .ok();
+                }
+                async_file.flush().await?;
+                let mut std_file = async_file.into_std().await;
+
+                let extracted = tokio::task::spawn_blocking(move || {
+                    extract_manifest_from_reader(&mut std_file, copied, ManifestLookup::UploadAuto)
+                })
+                .await??;
+
+                let curseforge_resolved = match extracted {
+                    ExtractedManifest::Modrinth => None,
+                    ExtractedManifest::Curseforge(manifest_bytes) => Some(
+                        crate::providers::curseforge::resolve_manifest(
+                            settings.curseforge_key(),
+                            &manifest_bytes,
+                        )
+                        .await?,
+                    ),
+                };
 
                 let script = crate::install::script(ScriptOptions {
                     source: ScriptSource::Upload {
@@ -293,10 +370,10 @@ mod post {
                     },
                     mode: data.mode,
                     accept_eula: data.accept_eula,
-                    curseforge_key: settings.curseforge_key(),
+                    curseforge_resolved: curseforge_resolved.as_ref(),
                     excluded_mods: &settings.excluded_mods,
                     image: &settings.installer_image,
-                });
+                })?;
                 let display_name = if pack_name.is_empty() {
                     "Uploaded Modpack".to_string()
                 } else {

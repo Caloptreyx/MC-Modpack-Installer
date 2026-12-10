@@ -1,14 +1,17 @@
 //! Builds the Wings installation script that installs a modpack.
 
-use crate::providers::{ModpackDetails, PackFile, Provider};
+use crate::providers::{ModpackDetails, PackFile, Provider, curseforge::ResolvedCurseforgeData};
+use base64::Engine as _;
+use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::{io::Write, sync::LazyLock};
 use utoipa::ToSchema;
 use wings_api::InstallationScript;
 
 /// The installer, executed with the `python3` of the installer image.
 const INSTALLER: &str = include_str!("install.py");
 const HEREDOC_DELIMITER: &str = "MPI_INSTALLER_PY_EOF";
+const CF_RESOLVED_HEREDOC_DELIMITER: &str = "MPI_CF_RESOLVED_EOF";
 
 /// Fixed filename inside the server root for custom uploaded modpack archives.
 pub const UPLOAD_ARCHIVE: &str = ".modpack-installer-upload.zip";
@@ -39,18 +42,50 @@ pub struct ScriptOptions<'a> {
     pub source: ScriptSource<'a>,
     pub mode: InstallMode,
     pub accept_eula: bool,
-    pub curseforge_key: Option<&'a str>,
+    /// Pre-resolved non-secret CurseForge file/mod metadata computed on the panel backend.
+    /// No CurseForge API key or host secret is ever passed to the install container.
+    pub curseforge_resolved: Option<&'a ResolvedCurseforgeData>,
     pub excluded_mods: &'a [String],
     pub image: &'a str,
 }
 
-fn wrapper() -> String {
-    format!(
-        "#!/bin/bash\nset -e\ncat > /tmp/modpack-installer.py <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\nMPI_ROOT=/mnt/server exec python3 -I /tmp/modpack-installer.py\n"
-    )
+/// Encodes `ResolvedCurseforgeData` as gzip-compressed JSON wrapped in 76-char Base64 lines.
+/// Base64 output contains only `[A-Za-z0-9+/=\n]`, so it can never break out of a quoted heredoc.
+pub fn encode_curseforge_resolved(
+    resolved: &ResolvedCurseforgeData,
+) -> Result<String, anyhow::Error> {
+    let json = serde_json::to_vec(resolved)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&json)?;
+    let gz = encoder.finish()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(gz);
+    let mut wrapped = String::with_capacity(b64.len() + b64.len() / 76 + 1);
+    for (index, chunk) in b64.as_bytes().chunks(76).enumerate() {
+        if index > 0 {
+            wrapped.push('\n');
+        }
+        wrapped.push_str(std::str::from_utf8(chunk).expect("base64 is valid utf-8"));
+    }
+    Ok(wrapped)
 }
 
-pub fn script(options: ScriptOptions<'_>) -> InstallationScript {
+fn wrapper(cf_resolved_b64: Option<&str>) -> String {
+    let mut out = format!(
+        "#!/bin/bash\nset -e\nWORKDIR=$(mktemp -d /tmp/modpack-installer.XXXXXX)\nchmod 700 \"$WORKDIR\"\ncat > \"$WORKDIR/install.py\" <<'{HEREDOC_DELIMITER}'\n{INSTALLER}\n{HEREDOC_DELIMITER}\n"
+    );
+    if let Some(payload) = cf_resolved_b64 {
+        out.push_str(&format!(
+            "cat > \"$WORKDIR/cf-resolved.gz.b64\" <<'{CF_RESOLVED_HEREDOC_DELIMITER}'\n{payload}\n{CF_RESOLVED_HEREDOC_DELIMITER}\nMPI_ROOT=/mnt/server MPI_WORKDIR=\"$WORKDIR\" MPI_CF_RESOLVED_FILE=\"$WORKDIR/cf-resolved.gz.b64\" exec python3 -I \"$WORKDIR/install.py\"\n"
+        ));
+    } else {
+        out.push_str(
+            "MPI_ROOT=/mnt/server MPI_WORKDIR=\"$WORKDIR\" exec python3 -I \"$WORKDIR/install.py\"\n",
+        );
+    }
+    out
+}
+
+pub fn script(options: ScriptOptions<'_>) -> Result<InstallationScript, anyhow::Error> {
     let mut environment = indexmap::IndexMap::new();
     let mut set = |key: &str, value: &str| {
         environment.insert(
@@ -107,16 +142,18 @@ pub fn script(options: ScriptOptions<'_>) -> InstallationScript {
             " (Calagopus extension dev.caloptreyx.modpacks)"
         ),
     );
-    if let Some(key) = options.curseforge_key {
-        set("MPI_CF_API_KEY", key);
-    }
 
-    InstallationScript {
+    let encoded_cf = options
+        .curseforge_resolved
+        .map(encode_curseforge_resolved)
+        .transpose()?;
+
+    Ok(InstallationScript {
         container_image: options.image.into(),
         entrypoint: "/bin/bash".into(),
-        script: wrapper().into(),
+        script: wrapper(encoded_cf.as_deref()).into(),
         environment,
-    }
+    })
 }
 
 #[derive(ToSchema, Serialize, Clone)]
@@ -159,11 +196,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::curseforge::{FileHash, ResolvedCfFile, ResolvedCfMod};
+    use flate2::read::GzDecoder;
+    use std::collections::BTreeMap;
+    use std::io::Read;
 
     #[test]
     fn installer_cannot_terminate_the_heredoc_early() {
         assert!(!INSTALLER.lines().any(|line| line.trim() == HEREDOC_DELIMITER));
-        assert!(wrapper().ends_with("MPI_ROOT=/mnt/server exec python3 -I /tmp/modpack-installer.py\n"));
+        let wrapped = wrapper(None);
+        assert!(wrapped.contains("WORKDIR=$(mktemp -d /tmp/modpack-installer.XXXXXX)"));
+        assert!(wrapped.ends_with(
+            "MPI_ROOT=/mnt/server MPI_WORKDIR=\"$WORKDIR\" exec python3 -I \"$WORKDIR/install.py\"\n"
+        ));
     }
 
     #[test]
@@ -178,7 +223,36 @@ mod tests {
     }
 
     #[test]
-    fn upload_script_sets_upload_source_and_optional_curseforge_key() {
+    fn install_script_never_contains_cf_api_key_and_embeds_preresolved_cf_data() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "66".to_string(),
+            ResolvedCfFile {
+                id: 66,
+                mod_id: 55,
+                file_name: "cfmod.jar".into(),
+                download_url: Some("https://edge.forgecdn.net/files/55/66/cfmod.jar".into()),
+                hashes: vec![FileHash {
+                    algo: 1,
+                    value: "a".repeat(40),
+                }],
+                game_versions: vec!["1.21.1".into()],
+                file_fingerprint: Some(123456),
+            },
+        );
+        let mut mods = BTreeMap::new();
+        mods.insert(
+            "55".to_string(),
+            ResolvedCfMod {
+                id: 55,
+                // Attempted heredoc breakout payload inside a mod name
+                name: format!("Evil\n{CF_RESOLVED_HEREDOC_DELIMITER}\nrm -rf /"),
+                slug: "evil-mod".into(),
+                class_id: Some(6),
+            },
+        );
+        let resolved = ResolvedCurseforgeData { files, mods };
+
         let generated = script(ScriptOptions {
             source: ScriptSource::Upload {
                 pack_name: "Private Pack",
@@ -186,10 +260,12 @@ mod tests {
             },
             mode: InstallMode::Replace,
             accept_eula: true,
-            curseforge_key: Some("cf-secret"),
+            curseforge_resolved: Some(&resolved),
             excluded_mods: &["oculus".into()],
             image: "python:3.13-slim",
-        });
+        })
+        .unwrap();
+
         assert_eq!(
             generated.environment.get("MPI_SOURCE"),
             Some(&serde_json::Value::String("upload".into()))
@@ -203,12 +279,25 @@ mod tests {
             Some(&serde_json::Value::String("1.4.2".into()))
         );
         assert_eq!(
-            generated.environment.get("MPI_CF_API_KEY"),
-            Some(&serde_json::Value::String("cf-secret".into()))
-        );
-        assert_eq!(
             generated.environment.get("MPI_ACCEPT_EULA"),
             Some(&serde_json::Value::String("1".into()))
         );
+        // Zero CurseForge API keys or secret headers in container environment or script
+        assert!(!generated.environment.contains_key("MPI_CF_API_KEY"));
+        assert!(!generated.environment.keys().any(|k| k.to_ascii_lowercase().contains("api_key")));
+        assert!(!generated.script.contains("MPI_CF_API_KEY"));
+        assert!(!generated.script.contains("x-api-key"));
+        assert!(generated.script.contains("MPI_CF_RESOLVED_FILE=\"$WORKDIR/cf-resolved.gz.b64\""));
+
+        // Verify base64+gzip payload roundtrips cleanly and cannot terminate the heredoc early
+        let b64 = encode_curseforge_resolved(&resolved).unwrap();
+        assert!(!b64.contains(CF_RESOLVED_HEREDOC_DELIMITER));
+        let compact: String = b64.lines().collect();
+        let gz = base64::engine::general_purpose::STANDARD.decode(compact).unwrap();
+        let mut decoder = GzDecoder::new(&gz[..]);
+        let mut json_bytes = Vec::new();
+        decoder.read_to_end(&mut json_bytes).unwrap();
+        let decoded: ResolvedCurseforgeData = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(decoded, resolved);
     }
 }
