@@ -6,7 +6,7 @@ mod post {
         install::{InstallMode, ScriptOptions, ScriptSource, UPLOAD_ARCHIVE},
         providers::{Client, ModpackSource, Provider},
         zip_manifest::{
-            ExtractedManifest, MAX_ARCHIVE_BYTES, ManifestLookup, extract_manifest_from_reader,
+            ExtractedManifest, ManifestLookup, extract_manifest_from_reader,
             fetch_remote_curseforge_manifest, read_bounded_stream_to_tempfile,
         },
     };
@@ -19,7 +19,9 @@ mod post {
         jwt::BasePayload,
         models::{
             ByUuid, UpdatableModel,
-            server::{GetServer, GetServerActivityLogger, Server, ServerStatus, UpdateServerOptions},
+            server::{
+                GetServer, GetServerActivityLogger, Server, ServerStatus, UpdateServerOptions,
+            },
             user::{GetPermissionManager, GetUser},
         },
         response::{ApiResponse, ApiResponseResult},
@@ -127,8 +129,12 @@ mod post {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "version_id is required for platform installs".to_string())?;
-                if project_id.chars().any(char::is_control) || version_id.chars().any(char::is_control) {
-                    return Err("project_id and version_id must not contain control characters".to_string());
+                if project_id.chars().any(char::is_control)
+                    || version_id.chars().any(char::is_control)
+                {
+                    return Err(
+                        "project_id and version_id must not contain control characters".to_string(),
+                    );
                 }
                 Ok(ValidatedInstallTarget::Platform {
                     provider,
@@ -138,7 +144,8 @@ mod post {
             }
             ModpackSource::Upload => {
                 let pack_name = sanitize_display_field(data.pack_name.as_deref(), "pack_name")?;
-                let version_name = sanitize_display_field(data.version_name.as_deref(), "version_name")?;
+                let version_name =
+                    sanitize_display_field(data.version_name.as_deref(), "version_name")?;
                 Ok(ValidatedInstallTarget::Upload {
                     pack_name,
                     version_name,
@@ -233,18 +240,26 @@ mod post {
                         .ok();
                 }
 
-                let pack = client.pack_file(&project, &version_id).await?;
+                let pack = client
+                    .pack_file(&project, &version_id, &settings.security)
+                    .await?;
                 let curseforge_resolved = if provider == Provider::Curseforge {
                     let manifest_bytes = fetch_remote_curseforge_manifest(
                         &pack.url,
                         crate::providers::curseforge::PACK_HOSTS,
+                        &settings.security,
                     )
                     .await?;
-                    Some(client.resolve_curseforge_manifest(&manifest_bytes).await?)
+                    Some(
+                        client
+                            .resolve_curseforge_manifest(&manifest_bytes, &settings.security)
+                            .await?,
+                    )
                 } else {
                     None
                 };
                 let script = crate::install::script(ScriptOptions {
+                    security: &settings.security,
                     source: ScriptSource::Platform {
                         provider,
                         project: &project,
@@ -257,7 +272,13 @@ mod post {
                     excluded_mods: &settings.excluded_mods,
                     image: &settings.installer_image,
                 })?;
-                (script, project.id, version_id, project.name, pack.version_name)
+                (
+                    script,
+                    project.id,
+                    version_id,
+                    project.name,
+                    pack.version_name,
+                )
             }
             ValidatedInstallTarget::Upload {
                 pack_name,
@@ -287,22 +308,25 @@ mod post {
                     .await
                 {
                     Ok(response) => response.entries,
-                    Err(wings_api::client::ApiHttpError::Http(StatusCode::NOT_FOUND, _)) => Vec::new(),
+                    Err(wings_api::client::ApiHttpError::Http(StatusCode::NOT_FOUND, _)) => {
+                        Vec::new()
+                    }
                     Err(err) => return Err(err.into()),
                 };
 
-                let Some(entry) = stat
-                    .into_iter()
-                    .find(|entry| entry.name == UPLOAD_ARCHIVE && entry.file && !entry.directory && entry.size > 0)
-                else {
+                let Some(entry) = stat.into_iter().find(|entry| {
+                    entry.name == UPLOAD_ARCHIVE && entry.file && !entry.directory && entry.size > 0
+                }) else {
                     return ApiResponse::error("uploaded modpack archive not found in server root")
                         .with_status(StatusCode::BAD_REQUEST)
                         .ok();
                 };
-                if entry.size > MAX_ARCHIVE_BYTES {
-                    return ApiResponse::error("uploaded modpack archive exceeds maximum supported size")
-                        .with_status(StatusCode::PAYLOAD_TOO_LARGE)
-                        .ok();
+                if entry.size > settings.security.panel_max_archive_bytes {
+                    return ApiResponse::error(
+                        "uploaded modpack archive exceeds maximum supported size",
+                    )
+                    .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .ok();
                 }
 
                 // Stream the uploaded archive from Wings via `/download/file` (Wings's
@@ -375,10 +399,17 @@ mod post {
                     .ok();
                 }
 
-                let (mut std_file, copied) = read_bounded_stream_to_tempfile(response).await?;
+                let (mut std_file, copied) =
+                    read_bounded_stream_to_tempfile(response, &settings.security).await?;
 
+                let security = settings.security.clone();
                 let extracted = tokio::task::spawn_blocking(move || {
-                    extract_manifest_from_reader(&mut std_file, copied, ManifestLookup::UploadAuto)
+                    extract_manifest_from_reader(
+                        &mut std_file,
+                        copied,
+                        ManifestLookup::UploadAuto,
+                        &security,
+                    )
                 })
                 .await??;
 
@@ -388,12 +419,14 @@ mod post {
                         crate::providers::curseforge::resolve_manifest(
                             settings.curseforge_key(),
                             &manifest_bytes,
+                            &settings.security,
                         )
                         .await?,
                     ),
                 };
 
                 let script = crate::install::script(ScriptOptions {
+                    security: &settings.security,
                     source: ScriptSource::Upload {
                         pack_name: &pack_name,
                         version_name: &version_name,
@@ -414,7 +447,13 @@ mod post {
                 } else {
                     version_name.clone()
                 };
-                (script, "upload".to_string(), ver_label, display_name, version_name)
+                (
+                    script,
+                    "upload".to_string(),
+                    ver_label,
+                    display_name,
+                    version_name,
+                )
             }
         };
 
@@ -435,13 +474,27 @@ mod post {
         if let Some(image) = &docker_image {
             permissions.has_server_permission("startup.docker-image")?;
 
-            if !server.egg.docker_images.values().any(|egg_image| egg_image == image) {
+            if !server
+                .egg
+                .docker_images
+                .values()
+                .any(|egg_image| egg_image == image)
+            {
                 return ApiResponse::error("the specified docker image is not available")
                     .with_status(StatusCode::EXPECTATION_FAILED)
                     .ok();
             }
-            if !state.settings.get().await?.server.allow_overwriting_custom_docker_image
-                && !server.egg.docker_images.values().any(|egg_image| *egg_image == server.image)
+            if !state
+                .settings
+                .get()
+                .await?
+                .server
+                .allow_overwriting_custom_docker_image
+                && !server
+                    .egg
+                    .docker_images
+                    .values()
+                    .any(|egg_image| *egg_image == server.image)
             {
                 return ApiResponse::error("overwriting custom docker images is not allowed")
                     .with_status(StatusCode::EXPECTATION_FAILED)
@@ -458,9 +511,11 @@ mod post {
                     .try_set_status(state.database.write(), Some(failed_status), None)
                     .await?
                 {
-                    return ApiResponse::error("the server is already installing or restoring a backup")
-                        .with_status(StatusCode::CONFLICT)
-                        .ok();
+                    return ApiResponse::error(
+                        "the server is already installing or restoring a backup",
+                    )
+                    .with_status(StatusCode::CONFLICT)
+                    .ok();
                 }
                 Server::invalidate_cached(&state.database, server.uuid).await;
                 Some(failed_status)
@@ -598,7 +653,8 @@ mod post {
             );
 
             // Missing optional pack_name / version_name is allowed for upload
-            let minimal: Payload = serde_json::from_str(r#"{"source":"upload","mode":"wipe"}"#).unwrap();
+            let minimal: Payload =
+                serde_json::from_str(r#"{"source":"upload","mode":"wipe"}"#).unwrap();
             assert!(minimal.validate().is_ok());
             assert_eq!(
                 validate_install_request(&minimal).unwrap(),
@@ -617,7 +673,8 @@ mod post {
 
             // Blank pack_name rejected
             let blank: Payload =
-                serde_json::from_str(r#"{"source":"upload","pack_name":"   ","mode":"replace"}"#).unwrap();
+                serde_json::from_str(r#"{"source":"upload","pack_name":"   ","mode":"replace"}"#)
+                    .unwrap();
             assert!(validate_install_request(&blank).is_err());
         }
 
@@ -637,12 +694,16 @@ mod post {
                 }
             );
 
-            let missing_project: Payload =
-                serde_json::from_str(r#"{"provider":"curseforge","version_id":"123","mode":"replace"}"#).unwrap();
+            let missing_project: Payload = serde_json::from_str(
+                r#"{"provider":"curseforge","version_id":"123","mode":"replace"}"#,
+            )
+            .unwrap();
             assert!(validate_install_request(&missing_project).is_err());
 
-            let missing_version: Payload =
-                serde_json::from_str(r#"{"provider":"modrinth","project_id":"1KVo5zza","mode":"replace"}"#).unwrap();
+            let missing_version: Payload = serde_json::from_str(
+                r#"{"provider":"modrinth","project_id":"1KVo5zza","mode":"replace"}"#,
+            )
+            .unwrap();
             assert!(validate_install_request(&missing_version).is_err());
         }
     }

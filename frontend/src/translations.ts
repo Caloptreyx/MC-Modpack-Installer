@@ -247,6 +247,7 @@ const translations = defineTranslations({
             providers: 'Platforms',
             installation: 'Installation',
             policies: 'Policies',
+            security: 'Security',
           },
           providers: {
             modrinth: 'Enable Modrinth',
@@ -276,6 +277,59 @@ const translations = defineTranslations({
             excludedMods: 'Additional client-only mods',
             excludedModsDescription:
               'Removed from the server after installing. Enter mod ids (e.g. oculus) or filename patterns (e.g. *-client-*.jar).',
+          },
+          security: {
+            info: 'These administrator-only policies apply to installer downloads and archives, including redirects. Configure them to suit your network and installation requirements. Filesystem path, symlink, secret and execution isolation protections always remain enabled. Limits must be positive integers.',
+            requireHttps: 'Require HTTPS',
+            requireHttpsDescription: 'Disable to also allow HTTP. Other URL schemes are always blocked.',
+            verifyTls: 'Verify TLS certificates',
+            verifyTlsDescription:
+              'Validate HTTPS certificates and hostnames. Disabling permits man-in-the-middle attacks.',
+            blockNonGlobalIps: 'Block non-global IP addresses',
+            blockNonGlobalIpsDescription:
+              'Reject private, loopback, link-local, reserved and other non-global addresses.',
+            enforceHostAllowlist: 'Enforce download host allowlists',
+            enforceHostAllowlistDescription:
+              'Restrict downloads and redirects to approved platform, loader and runtime hosts.',
+            blockUrlCredentials: 'Block credentials in URLs',
+            blockUrlCredentialsDescription: 'Reject download URLs containing a username or password.',
+            restrictPorts: 'Restrict download ports',
+            restrictPortsDescription: 'Allow only the standard port for the URL scheme (HTTPS 443 or HTTP 80).',
+            stripSensitiveHeaders: 'Strip sensitive redirect headers',
+            stripSensitiveHeadersDescription:
+              'Remove Authorization and Cookie headers when redirecting to another host.',
+            requireHashes: 'Require mod file hashes',
+            requireHashesDescription:
+              'Reject mod downloads without a cryptographic hash where the pack format requires one.',
+            verifyHashes: 'Verify supplied hashes',
+            verifyHashesDescription:
+              'Compare downloaded content against all hashes supplied by the platform or modpack.',
+            verifySizes: 'Verify declared file sizes',
+            verifySizesDescription:
+              'Compare downloads against sizes declared by the modpack. Incomplete HTTP transfers are always rejected.',
+            maxManifestBytes: 'Maximum manifest size (bytes)',
+            maxModMetadataBytes: 'Maximum mod metadata size (bytes)',
+            maxResponseBytes: 'Maximum API response size (bytes)',
+            maxExtractBytes: 'Maximum extracted archive size (bytes)',
+            maxExtractFiles: 'Maximum extracted archive file count',
+            maxDecompressionRatio: 'Maximum decompression ratio',
+            ratioCheckMinBytes: 'Decompression ratio check threshold (bytes)',
+            installerTimeoutSeconds: 'Loader installer timeout (seconds)',
+            requestTimeoutSeconds: 'Download and API request timeout (seconds)',
+            maxRedirects: 'Maximum download redirects',
+            maxRedirectRepeats: 'Maximum repeated redirects to the same URL',
+            panelMaxManifestBytes: 'Panel manifest size limit (bytes)',
+            panelMaxArchiveBytes: 'Panel uploaded/fallback archive size limit (bytes)',
+            panelMaxCentralDirectoryBytes: 'Panel ZIP central directory size limit (bytes)',
+            panelMaxCurseforgeFiles: 'Panel CurseForge manifest file limit',
+            panelMaxRedirects: 'Panel archive redirect limit',
+            panelRequestTimeoutSeconds: 'Panel archive request timeout (seconds)',
+            panelConnectTimeoutSeconds: 'Panel archive connection timeout (seconds)',
+            panelReadTimeoutSeconds: 'Panel archive read timeout (seconds)',
+            restoreDefaults: 'Restore defaults',
+            restoreDefaultsWarning:
+              'This will immediately save and apply the default security policies and limits, replacing your customizations. Other unsaved settings will not be saved or reset. Do you want to continue?',
+            invalidLimit: 'Enter an integer between 1 and 1099511627776.',
           },
           policies: {
             blockedProjects: 'Blocked modpacks',

@@ -15,6 +15,7 @@ import Switch from '@/elements/input/Switch.tsx';
 import TagsInput from '@/elements/input/TagsInput.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Tabs from '@/elements/layout/Tabs.tsx';
+import ConfirmationModal from '@/elements/modals/ConfirmationModal.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
@@ -25,7 +26,9 @@ import verifyCurseforgeKey from '../../api/admin/verifyCurseforgeKey.ts';
 import { ProviderDot } from '../../components/ProviderMark.tsx';
 import { isValidProjectRef } from '../../lib/policy.ts';
 import { modpackQueryKeys } from '../../lib/queryKeys.ts';
+import { securityPolicySchema } from '../../lib/schemas.ts';
 import { useExtTranslations } from '../../translations.ts';
+import SecuritySettings from './SecuritySettings.tsx';
 
 export default function AdminConfigurationPage() {
   const { t: tExt } = useExtTranslations();
@@ -43,6 +46,7 @@ export default function AdminConfigurationPage() {
   const [removingKey, setRemovingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [confirmRestore, setConfirmRestore] = useState(false);
 
   useEffect(() => {
     if (data) setSettings(data);
@@ -66,12 +70,17 @@ export default function AdminConfigurationPage() {
   const validInstallerImage = trimmedImage.length > 0 && !/\s/.test(trimmedImage);
   const invalidBlocked = settings.blockedProjects.filter((entry) => !isValidProjectRef(entry));
   const invalidRecommended = settings.recommendedProjects.filter((entry) => !isValidProjectRef(entry));
-  const validForm = validInstallerImage && invalidBlocked.length === 0 && invalidRecommended.length === 0;
+  const validForm =
+    validInstallerImage &&
+    invalidBlocked.length === 0 &&
+    invalidRecommended.length === 0 &&
+    securityPolicySchema.safeParse(settings.security).success;
 
   const doSave = async () => {
     setSaving(true);
     try {
       const saved = await updateSettings({
+        security: settings.security,
         modrinthEnabled: settings.modrinthEnabled,
         curseforgeEnabled: settings.curseforgeEnabled,
         curseforgeApiKey: removingKey ? '' : trimmedApiKey || undefined,
@@ -110,6 +119,35 @@ export default function AdminConfigurationPage() {
     }
   };
 
+  const doRestoreDefaults = async () => {
+    if (!canManage || saving) return;
+    setSaving(true);
+    try {
+      // Preserve unrelated saved settings and leave unsaved form edits untouched.
+      const current = await getSettings();
+      const saved = await updateSettings({
+        ...current,
+        security: securityPolicySchema.parse({}),
+      });
+      setSettings((draft) => (draft ? { ...draft, security: saved.security } : saved));
+      // Mark the cached admin snapshot stale without replacing the current draft.
+      void queryClient.invalidateQueries({
+        queryKey: modpackQueryKeys.adminSettings(),
+        refetchType: 'none',
+      });
+      void queryClient.invalidateQueries({
+        queryKey: modpackQueryKeys.all(),
+        predicate: (query) => query.queryKey[2] !== 'admin',
+      });
+      setConfirmRestore(false);
+      addToast(tExt('pages.admin.modpacks.toast.saved', {}), 'success');
+    } catch (err) {
+      addToast(httpErrorToHuman(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <Stack gap='lg'>
       <Tabs defaultValue='providers'>
@@ -117,6 +155,7 @@ export default function AdminConfigurationPage() {
           <Tabs.Tab value='providers'>{tExt('pages.admin.modpacks.tabs.providers', {})}</Tabs.Tab>
           <Tabs.Tab value='installation'>{tExt('pages.admin.modpacks.tabs.installation', {})}</Tabs.Tab>
           <Tabs.Tab value='policies'>{tExt('pages.admin.modpacks.tabs.policies', {})}</Tabs.Tab>
+          <Tabs.Tab value='security'>{tExt('pages.admin.modpacks.tabs.security', {})}</Tabs.Tab>
         </Tabs.List>
 
         <Tabs.Panel value='providers' pt='md'>
@@ -231,6 +270,14 @@ export default function AdminConfigurationPage() {
           </Stack>
         </Tabs.Panel>
 
+        <Tabs.Panel value='security' pt='md'>
+          <SecuritySettings
+            value={settings.security}
+            disabled={!canManage}
+            onChange={(security) => update({ security })}
+          />
+        </Tabs.Panel>
+
         <Tabs.Panel value='policies' pt='md'>
           <Stack gap='md'>
             <fieldset disabled={!canManage} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
@@ -269,12 +316,25 @@ export default function AdminConfigurationPage() {
         </Tabs.Panel>
       </Tabs>
 
-      <Group justify='flex-end'>
+      <ConfirmationModal
+        opened={confirmRestore}
+        onClose={() => setConfirmRestore(false)}
+        title={tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        confirm={tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        confirmColor='red'
+        onConfirmed={doRestoreDefaults}
+      >
+        <Alert color='yellow'>{tExt('pages.admin.modpacks.security.restoreDefaultsWarning', {})}</Alert>
+      </ConfirmationModal>
+      <Group justify='flex-start'>
         <AdminCan action='modpacks.manage' cantSave>
           <Button onClick={doSave} loading={saving} disabled={!validForm}>
             {tExt('pages.admin.modpacks.button.save', {})}
           </Button>
         </AdminCan>
+        <Button color='red' disabled={!canManage || saving} onClick={() => setConfirmRestore(true)}>
+          {tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        </Button>
       </Group>
     </Stack>
   );

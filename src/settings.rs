@@ -61,6 +61,7 @@ where
 
 #[derive(Clone)]
 pub struct ExtensionSettingsData {
+    pub security: crate::security::SecurityPolicy,
     /// Whether modpacks can be browsed and installed from Modrinth.
     pub modrinth_enabled: bool,
     /// Whether modpacks can be browsed and installed from CurseForge (requires an API key).
@@ -83,6 +84,7 @@ pub struct ExtensionSettingsData {
 impl Default for ExtensionSettingsData {
     fn default() -> Self {
         Self {
+            security: Default::default(),
             modrinth_enabled: true,
             curseforge_enabled: true,
             curseforge_api_key: None,
@@ -127,6 +129,7 @@ impl SettingsSerializeExt for ExtensionSettingsData {
         serializer: SettingsSerializer,
     ) -> Result<SettingsSerializer, anyhow::Error> {
         let serializer = serializer
+            .write_serde_setting("security", &self.security)?
             .write_serde_setting("modrinth_enabled", &self.modrinth_enabled)?
             .write_serde_setting("curseforge_enabled", &self.curseforge_enabled)?
             .write_serde_setting("allow_clean_install", &self.allow_clean_install)?
@@ -136,7 +139,11 @@ impl SettingsSerializeExt for ExtensionSettingsData {
             .write_serde_setting("recommended_projects", &self.recommended_projects)?;
 
         Ok(
-            match self.curseforge_api_key.as_deref().filter(|key| !key.is_empty()) {
+            match self
+                .curseforge_api_key
+                .as_deref()
+                .filter(|key| !key.is_empty())
+            {
                 Some(key) => {
                     serializer
                         .write_raw_encrypted_setting("curseforge_api_key", key)
@@ -188,6 +195,11 @@ impl SettingsDeserializeExt for ExtensionSettingsDataDeserializer {
             .collect();
 
         Ok(Box::new(ExtensionSettingsData {
+            security: deserializer
+                .read_serde_setting::<crate::security::SecurityPolicy>("security")
+                .ok()
+                .filter(|policy| policy.is_valid())
+                .unwrap_or_default(),
             modrinth_enabled: deserializer
                 .read_serde_setting("modrinth_enabled")
                 .unwrap_or(defaults.modrinth_enabled),
@@ -250,19 +262,19 @@ mod tests {
             "modrinth:../escape",
             "upload:foo",
         ] {
-            assert_eq!(normalize_project_ref(bad), None, "{bad:?} should be rejected");
+            assert_eq!(
+                normalize_project_ref(bad),
+                None,
+                "{bad:?} should be rejected"
+            );
         }
     }
 
     #[test]
     fn project_ref_lists_deduplicate_and_report_invalid_entries() {
-        let list = normalize_project_refs([
-            "Modrinth:FO",
-            "modrinth:fo",
-            "CurseForge:12345",
-            "   ",
-        ])
-        .unwrap();
+        let list =
+            normalize_project_refs(["Modrinth:FO", "modrinth:fo", "CurseForge:12345", "   "])
+                .unwrap();
         assert_eq!(list, ["modrinth:fo", "curseforge:12345"]);
 
         let err = normalize_project_refs(["modrinth:ok", "curseforge:abc"]).unwrap_err();

@@ -39,6 +39,7 @@ pub enum ScriptSource<'a> {
 }
 
 pub struct ScriptOptions<'a> {
+    pub security: &'a crate::security::SecurityPolicy,
     pub source: ScriptSource<'a>,
     pub mode: InstallMode,
     pub accept_eula: bool,
@@ -95,6 +96,7 @@ pub fn script(options: ScriptOptions<'_>) -> Result<InstallationScript, anyhow::
     };
 
     set("MPI_ROOT", "/mnt/server");
+    set("MPI_SECURITY", &serde_json::to_string(options.security)?);
     match options.source {
         ScriptSource::Platform {
             provider,
@@ -109,7 +111,10 @@ pub fn script(options: ScriptOptions<'_>) -> Result<InstallationScript, anyhow::
             set("MPI_VERSION_ID", version_id);
             set("MPI_PACK_NAME", &project.name);
             set("MPI_VERSION_NAME", &pack.version_name);
-            set("MPI_ICON_URL", project.icon_url.as_deref().unwrap_or_default());
+            set(
+                "MPI_ICON_URL",
+                project.icon_url.as_deref().unwrap_or_default(),
+            );
         }
         ScriptSource::Upload {
             pack_name,
@@ -132,7 +137,10 @@ pub fn script(options: ScriptOptions<'_>) -> Result<InstallationScript, anyhow::
             InstallMode::Wipe => "wipe",
         },
     );
-    set("MPI_ACCEPT_EULA", if options.accept_eula { "1" } else { "0" });
+    set(
+        "MPI_ACCEPT_EULA",
+        if options.accept_eula { "1" } else { "0" },
+    );
     set("MPI_EXCLUDE", &options.excluded_mods.join("\n"));
     set(
         "MPI_USER_AGENT",
@@ -181,7 +189,12 @@ pub fn java_version_of(value: &str) -> Option<u32> {
 
 pub fn docker_images<'a, I>(images: I) -> Vec<DockerImage>
 where
-    I: IntoIterator<Item = (&'a compact_str::CompactString, &'a compact_str::CompactString)>,
+    I: IntoIterator<
+        Item = (
+            &'a compact_str::CompactString,
+            &'a compact_str::CompactString,
+        ),
+    >,
 {
     images
         .into_iter()
@@ -203,7 +216,11 @@ mod tests {
 
     #[test]
     fn installer_cannot_terminate_the_heredoc_early() {
-        assert!(!INSTALLER.lines().any(|line| line.trim() == HEREDOC_DELIMITER));
+        assert!(
+            !INSTALLER
+                .lines()
+                .any(|line| line.trim() == HEREDOC_DELIMITER)
+        );
         let wrapped = wrapper(None);
         assert!(wrapped.contains("WORKDIR=$(mktemp -d \"$BASE_TMP/modpack-installer.XXXXXX\")"));
         assert!(wrapped.ends_with(
@@ -218,7 +235,10 @@ mod tests {
         assert_eq!(java_version_of("Java 1.8.0_392"), Some(8));
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:java_8"), Some(8));
         assert_eq!(java_version_of("eclipse-temurin:17-jre"), Some(17));
-        assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:java_25"), Some(25));
+        assert_eq!(
+            java_version_of("ghcr.io/ptero-eggs/yolks:java_25"),
+            Some(25)
+        );
         assert_eq!(java_version_of("ghcr.io/ptero-eggs/yolks:debian"), None);
     }
 
@@ -253,7 +273,13 @@ mod tests {
         );
         let resolved = ResolvedCurseforgeData { files, mods };
 
+        let security = crate::security::SecurityPolicy {
+            block_non_global_ips: false,
+            max_extract_files: 42,
+            ..Default::default()
+        };
         let generated = script(ScriptOptions {
+            security: &security,
             source: ScriptSource::Upload {
                 pack_name: "Private Pack",
                 version_name: "1.4.2",
@@ -266,6 +292,18 @@ mod tests {
         })
         .unwrap();
 
+        let installed_policy: crate::security::SecurityPolicy = serde_json::from_str(
+            generated
+                .environment
+                .get("MPI_SECURITY")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!installed_policy.block_non_global_ips);
+        assert_eq!(installed_policy.max_extract_files, 42);
+        assert!(installed_policy.require_https);
         assert_eq!(
             generated.environment.get("MPI_SOURCE"),
             Some(&serde_json::Value::String("upload".into()))
@@ -284,16 +322,27 @@ mod tests {
         );
         // Zero CurseForge API keys or secret headers in container environment or script
         assert!(!generated.environment.contains_key("MPI_CF_API_KEY"));
-        assert!(!generated.environment.keys().any(|k| k.to_ascii_lowercase().contains("api_key")));
+        assert!(
+            !generated
+                .environment
+                .keys()
+                .any(|k| k.to_ascii_lowercase().contains("api_key"))
+        );
         assert!(!generated.script.contains("MPI_CF_API_KEY"));
         assert!(!generated.script.contains("x-api-key"));
-        assert!(generated.script.contains("MPI_CF_RESOLVED_FILE=\"$WORKDIR/cf-resolved.gz.b64\""));
+        assert!(
+            generated
+                .script
+                .contains("MPI_CF_RESOLVED_FILE=\"$WORKDIR/cf-resolved.gz.b64\"")
+        );
 
         // Verify base64+gzip payload roundtrips cleanly and cannot terminate the heredoc early
         let b64 = encode_curseforge_resolved(&resolved).unwrap();
         assert!(!b64.contains(CF_RESOLVED_HEREDOC_DELIMITER));
         let compact: String = b64.lines().collect();
-        let gz = base64::engine::general_purpose::STANDARD.decode(compact).unwrap();
+        let gz = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .unwrap();
         let mut decoder = GzDecoder::new(&gz[..]);
         let mut json_bytes = Vec::new();
         decoder.read_to_end(&mut json_bytes).unwrap();

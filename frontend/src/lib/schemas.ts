@@ -166,7 +166,44 @@ export const overviewSchema = z.object({
 
 export type Overview = z.infer<typeof overviewSchema>;
 
+const securityLimitSchema = z.number().int().min(1).max(1099511627776);
+
+export const securityPolicySchema = z.object({
+  requireHttps: z.boolean().default(true),
+  verifyTls: z.boolean().default(true),
+  blockNonGlobalIps: z.boolean().default(true),
+  enforceHostAllowlist: z.boolean().default(true),
+  blockUrlCredentials: z.boolean().default(true),
+  restrictPorts: z.boolean().default(true),
+  stripSensitiveHeaders: z.boolean().default(true),
+  requireHashes: z.boolean().default(true),
+  verifyHashes: z.boolean().default(true),
+  verifySizes: z.boolean().default(true),
+  maxManifestBytes: securityLimitSchema.default(32 * 1024 * 1024),
+  maxModMetadataBytes: securityLimitSchema.default(2 * 1024 * 1024),
+  maxResponseBytes: securityLimitSchema.default(64 * 1024 * 1024),
+  maxExtractBytes: securityLimitSchema.default(2 * 1024 * 1024 * 1024),
+  maxExtractFiles: securityLimitSchema.default(20000),
+  maxDecompressionRatio: securityLimitSchema.default(100),
+  ratioCheckMinBytes: securityLimitSchema.default(16 * 1024 * 1024),
+  installerTimeoutSeconds: securityLimitSchema.default(600),
+  requestTimeoutSeconds: securityLimitSchema.default(120),
+  maxRedirects: securityLimitSchema.default(10),
+  maxRedirectRepeats: securityLimitSchema.default(4),
+  panelMaxManifestBytes: securityLimitSchema.default(16 * 1024 * 1024),
+  panelMaxArchiveBytes: securityLimitSchema.default(512 * 1024 * 1024),
+  panelMaxCentralDirectoryBytes: securityLimitSchema.default(16 * 1024 * 1024),
+  panelMaxCurseforgeFiles: securityLimitSchema.default(2000),
+  panelMaxRedirects: securityLimitSchema.default(5),
+  panelRequestTimeoutSeconds: securityLimitSchema.default(180),
+  panelConnectTimeoutSeconds: securityLimitSchema.default(10),
+  panelReadTimeoutSeconds: securityLimitSchema.default(30),
+});
+
+export type SecurityPolicy = z.infer<typeof securityPolicySchema>;
+
 export const adminSettingsSchema = z.object({
+  security: securityPolicySchema,
   modrinthEnabled: z.boolean(),
   curseforgeEnabled: z.boolean(),
   curseforgeConfigured: z.boolean(),
@@ -180,6 +217,7 @@ export const adminSettingsSchema = z.object({
 export type AdminSettings = z.infer<typeof adminSettingsSchema>;
 
 export const updateAdminSettingsSchema = z.object({
+  security: securityPolicySchema,
   modrinthEnabled: z.boolean(),
   curseforgeEnabled: z.boolean(),
   curseforgeApiKey: z.string().max(255).optional(),

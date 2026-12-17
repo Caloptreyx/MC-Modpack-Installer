@@ -319,6 +319,149 @@ class InstallerTestCase(unittest.TestCase):
 
     # ------------------------------------------------- post-staging wipe mode
 
+    def test_security_policy_defaults_and_environment_limits(self):
+        with mock.patch.dict(os.environ, {"MPI_SECURITY": "{}"}):
+            module = load_installer()
+        self.assertTrue(module.policy_enabled("block_non_global_ips"))
+        self.assertEqual(module.MAX_MANIFEST_BYTES, 32 * 1024 * 1024)
+        values = {
+            "max_manifest_bytes": 100, "max_mod_metadata_bytes": 101,
+            "max_response_bytes": 102, "max_extract_bytes": 103,
+            "max_extract_files": 104, "max_decompression_ratio": 105,
+            "ratio_check_min_bytes": 106, "installer_timeout_seconds": 107,
+            "request_timeout_seconds": 108, "max_redirects": 3,
+        }
+        with mock.patch.dict(os.environ, {"MPI_SECURITY": json.dumps(values)}):
+            module = load_installer()
+        for key, value in values.items():
+            if key == "max_redirects":
+                self.assertEqual(module.SafeRedirectHandler.max_redirections, value)
+            else:
+                self.assertEqual(getattr(module, key.upper()), value)
+        archive_bytes = io.BytesIO()
+        with zipfile.ZipFile(archive_bytes, "w") as archive:
+            archive.writestr("manifest.json", "x" * 101)
+        with zipfile.ZipFile(archive_bytes) as archive:
+            with self.assertRaises(module.InstallError):
+                module.read_zip_limited(archive, "manifest.json")
+        for bad in (0, -1, True, 1.5, 1_099_511_627_777):
+            with mock.patch.dict(os.environ, {"MPI_SECURITY": json.dumps({"max_extract_files": bad})}):
+                with self.assertRaises(ValueError):
+                    load_installer()
+        # Fields omitted from older policy payloads retain the previous defaults.
+        self.assertEqual(module.SafeRedirectHandler.max_repeats, 4)
+
+    def test_non_global_ip_policy_applies_to_downloads_and_redirects(self):
+        url = "https://edge.forgecdn.net/files/mod.jar"
+        origin = urllib.request.Request("https://cdn.modrinth.com/pack.mrpack")
+        dns_result = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.2.166", 443))]
+        handler = self.mod.SafeRedirectHandler(self.mod.ALLOWED_REDIRECT_HOSTS)
+        with mock.patch.object(socket, "getaddrinfo", return_value=dns_result):
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.validate_url(url, self.mod.CURSEFORGE_HOSTS)
+            with self.assertRaises(self.mod.SecurityError):
+                handler.redirect_request(origin, None, 302, "Found", {}, url)
+            self.mod.SECURITY = {"block_non_global_ips": False}
+            self.mod.validate_url(url, self.mod.CURSEFORGE_HOSTS)
+            self.assertEqual(handler.redirect_request(origin, None, 302, "Found", {}, url).full_url, url)
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.validate_url("http://edge.forgecdn.net/mod.jar", self.mod.CURSEFORGE_HOSTS)
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.validate_url("https://evil.example/mod.jar", self.mod.CURSEFORGE_HOSTS)
+
+    def test_independent_url_policies_and_unsafe_schemes(self):
+        cases = [
+            ("require_https", "http://cdn.modrinth.com/mod.jar"),
+            ("block_url_credentials", "https://user:pass@cdn.modrinth.com/mod.jar"),
+            ("restrict_ports", "https://cdn.modrinth.com:8443/mod.jar"),
+            ("enforce_host_allowlist", "https://other.example/mod.jar"),
+        ]
+        for key, url in cases:
+            with self.subTest(key=key):
+                self.mod.SECURITY = {}
+                with self.assertRaises(self.mod.SecurityError):
+                    self.mod.validate_url(url, self.mod.MRPACK_HOSTS, resolve_dns=False)
+                self.mod.SECURITY = {key: False}
+                self.mod.validate_url(url, self.mod.MRPACK_HOSTS, resolve_dns=False)
+                self.assertTrue(self.mod.host_allowed(url, self.mod.MRPACK_HOSTS))
+        self.mod.SECURITY = {key: False for key, _ in cases}
+        opener = self.mod.build_safe_opener()
+        self.assertTrue(any(isinstance(handler, self.mod.SafeHTTPHandler) for handler in opener.handlers))
+        for url in ("file:///etc/passwd", "ftp://cdn.modrinth.com/x", "data:text/plain,x"):
+            with self.assertRaises(self.mod.SecurityError):
+                opener.open(urllib.request.Request(url))
+        # Relaxed network policy never changes filesystem isolation.
+        self.assertIsNone(self.mod.safe_relative("../escape"))
+
+    def test_tls_and_redirect_header_policies(self):
+        secure = self.mod.SafeHTTPSHandler(self.mod.ALLOWED_REDIRECT_HOSTS)
+        self.assertTrue(secure._context.check_hostname)
+        self.mod.SECURITY = {"verify_tls": False, "strip_sensitive_headers": False}
+        relaxed = self.mod.SafeHTTPSHandler(self.mod.ALLOWED_REDIRECT_HOSTS)
+        self.assertFalse(relaxed._context.check_hostname)
+        req = urllib.request.Request("https://cdn.modrinth.com/x", headers={"Authorization": "test"})
+        with mock.patch.object(socket, "getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.1.1", 443)),
+        ]):
+            redirected = self.mod.SafeRedirectHandler(self.mod.ALLOWED_REDIRECT_HOSTS).redirect_request(
+                req, None, 302, "Found", {}, "https://edge.forgecdn.net/x",
+            )
+        self.assertEqual(redirected.get_header("Authorization"), "test")
+        credential_request = urllib.request.Request("https://user:p%40ss@cdn.modrinth.com/x")
+        self.mod.prepare_url_credentials(credential_request)
+        self.assertEqual(credential_request.full_url, "https://cdn.modrinth.com/x")
+        self.assertEqual(
+            credential_request.get_header("Authorization"),
+            "Basic " + base64.b64encode(b"user:p@ss").decode("ascii"),
+        )
+
+    def test_hash_requirement_policy_applies_during_manifest_parsing(self):
+        pack_bytes = self._make_mrpack_bytes(b"mod", "")
+        with zipfile.ZipFile(io.BytesIO(pack_bytes)) as archive:
+            with self.assertRaises(self.mod.InstallError):
+                self.mod.parse_modrinth(archive)
+        self.mod.SECURITY = {"require_hashes": False}
+        with zipfile.ZipFile(io.BytesIO(pack_bytes)) as archive:
+            self.mod.parse_modrinth(archive)
+
+    def test_hash_size_and_response_policy_enforcement(self):
+        url = "https://cdn.modrinth.com/x.jar"
+        destination = self.root / "x.jar"
+        opener = mock.Mock()
+        opener.open.side_effect = lambda *args, **kwargs: self._policy_response(b"payload")
+        with mock.patch.object(self.mod, "build_safe_opener", return_value=opener), mock.patch.object(
+            time, "sleep", return_value=None
+        ):
+            self.mod.SECURITY = {"require_hashes": False}
+            self.mod.download(url, destination, require_hash=True)
+            self.assertEqual(destination.read_bytes(), b"payload")
+
+            self.mod.SECURITY = {"verify_hashes": False}
+            self.mod.download(url, destination, hashes={"sha1": "0" * 40}, require_hash=True)
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.download(url, destination, require_hash=True)
+            with self.assertRaises(self.mod.InstallError):
+                self.mod.download(url, destination, size=1)
+
+            self.mod.SECURITY = {"verify_sizes": False}
+            self.mod.download(url, destination, size=1)
+            with self.assertRaises(self.mod.InstallError):
+                self.mod.download(url, destination, hashes={"sha1": "0" * 40})
+
+            self.mod.MAX_RESPONSE_BYTES = 3
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.request("https://api.modrinth.com/v2/test")
+            self.mod.MAX_RESPONSE_BYTES = 7
+            self.mod.REQUEST_TIMEOUT_SECONDS = 17
+            self.assertEqual(self.mod.request("https://api.modrinth.com/v2/test"), b"payload")
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 17)
+
+    @staticmethod
+    def _policy_response(payload):
+        response = io.BytesIO(payload)
+        response.headers = {}
+        return response
+
     def _make_mrpack_bytes(self, mod_bytes, mod_sha1, mod_sha512=None, override_files=None):
         buf = io.BytesIO()
         hashes = {"sha1": mod_sha1}
