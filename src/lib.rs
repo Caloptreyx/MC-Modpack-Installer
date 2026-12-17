@@ -13,6 +13,7 @@ mod detect;
 mod install;
 mod providers;
 mod routes;
+mod security;
 mod settings;
 mod zip_manifest;
 

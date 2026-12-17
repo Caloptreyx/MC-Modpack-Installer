@@ -144,7 +144,10 @@ pub enum Client {
 }
 
 impl Client {
-    pub fn new(settings: &ExtensionSettingsData, provider: Provider) -> Result<Self, anyhow::Error> {
+    pub fn new(
+        settings: &ExtensionSettingsData,
+        provider: Provider,
+    ) -> Result<Self, anyhow::Error> {
         match provider {
             Provider::Modrinth if settings.modrinth_enabled => Ok(Self::Modrinth),
             Provider::Curseforge => match settings.curseforge_key() {
@@ -215,10 +218,13 @@ impl Client {
         &self,
         project: &ModpackDetails,
         version_id: &str,
+        security: &crate::security::SecurityPolicy,
     ) -> Result<PackFile, anyhow::Error> {
         match self {
-            Self::Modrinth => modrinth::pack_file(&project.id, version_id).await,
-            Self::Curseforge(key) => curseforge::pack_file(key, &project.id, version_id).await,
+            Self::Modrinth => modrinth::pack_file(&project.id, version_id, security).await,
+            Self::Curseforge(key) => {
+                curseforge::pack_file(key, &project.id, version_id, security).await
+            }
         }
     }
 
@@ -226,18 +232,23 @@ impl Client {
     pub async fn resolve_curseforge_manifest(
         &self,
         manifest_bytes: &[u8],
+        security: &crate::security::SecurityPolicy,
     ) -> Result<curseforge::ResolvedCurseforgeData, anyhow::Error> {
         match self {
             Self::Modrinth => Err(user_error(
                 "CurseForge manifest resolution is not supported for Modrinth",
                 StatusCode::BAD_REQUEST,
             )),
-            Self::Curseforge(key) => curseforge::resolve_manifest(Some(key), manifest_bytes).await,
+            Self::Curseforge(key) => {
+                curseforge::resolve_manifest(Some(key), manifest_bytes, security).await
+            }
         }
     }
 }
 
-#[derive(ToSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[derive(
+    ToSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Loader {
     Fabric,
@@ -456,16 +467,9 @@ pub fn sorted_loaders<I: IntoIterator<Item = Loader>>(loaders: I) -> Vec<Loader>
 }
 
 /// Validates that `url` is a standard HTTPS URL (no userinfo, no custom port) on one of `hosts`.
+#[cfg(test)]
 pub fn is_https_url_on(url: &str, hosts: &[&str]) -> bool {
-    url::Url::parse(url).is_ok_and(|parsed| {
-        parsed.scheme() == "https"
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed.port().is_none()
-            && parsed
-                .host_str()
-                .is_some_and(|host| hosts.iter().any(|allowed| host.eq_ignore_ascii_case(allowed)))
-    })
+    crate::security::SecurityPolicy::default().allows_url(url, hosts)
 }
 
 /// Keeps only non-empty `http://` or `https://` URLs (stripping `javascript:`, `data:`, etc.).
@@ -498,8 +502,17 @@ mod tests {
     #[test]
     fn game_versions_sort_numerically_and_drop_snapshots() {
         let sorted = sort_game_versions(
-            ["1.20.9", "1.20.10", "26.1", "1.21.11", "25w14a", "1.21-pre1", "1.8", "1.20.10"]
-                .map(String::from),
+            [
+                "1.20.9",
+                "1.20.10",
+                "26.1",
+                "1.21.11",
+                "25w14a",
+                "1.21-pre1",
+                "1.8",
+                "1.20.10",
+            ]
+            .map(String::from),
         );
         assert_eq!(sorted, ["26.1", "1.21.11", "1.20.10", "1.20.9", "1.8"]);
     }
@@ -507,13 +520,34 @@ mod tests {
     #[test]
     fn pack_urls_require_exact_https_hosts_without_port_or_userinfo() {
         let hosts = ["cdn.modrinth.com"];
-        assert!(is_https_url_on("https://cdn.modrinth.com/data/a/b.mrpack", &hosts));
-        assert!(is_https_url_on("https://cdn.modrinth.com:443/data/a/b.mrpack", &hosts));
-        assert!(!is_https_url_on("http://cdn.modrinth.com/data/a/b.mrpack", &hosts));
-        assert!(!is_https_url_on("https://cdn.modrinth.com.evil.test/b.mrpack", &hosts));
-        assert!(!is_https_url_on("https://cdn.modrinth.com:8443/data/a/b.mrpack", &hosts));
-        assert!(!is_https_url_on("https://user@cdn.modrinth.com/data/a/b.mrpack", &hosts));
-        assert!(!is_https_url_on("https://user:pass@cdn.modrinth.com/data/a/b.mrpack", &hosts));
+        assert!(is_https_url_on(
+            "https://cdn.modrinth.com/data/a/b.mrpack",
+            &hosts
+        ));
+        assert!(is_https_url_on(
+            "https://cdn.modrinth.com:443/data/a/b.mrpack",
+            &hosts
+        ));
+        assert!(!is_https_url_on(
+            "http://cdn.modrinth.com/data/a/b.mrpack",
+            &hosts
+        ));
+        assert!(!is_https_url_on(
+            "https://cdn.modrinth.com.evil.test/b.mrpack",
+            &hosts
+        ));
+        assert!(!is_https_url_on(
+            "https://cdn.modrinth.com:8443/data/a/b.mrpack",
+            &hosts
+        ));
+        assert!(!is_https_url_on(
+            "https://user@cdn.modrinth.com/data/a/b.mrpack",
+            &hosts
+        ));
+        assert!(!is_https_url_on(
+            "https://user:pass@cdn.modrinth.com/data/a/b.mrpack",
+            &hosts
+        ));
     }
 
     #[test]
@@ -534,7 +568,10 @@ mod tests {
     #[test]
     fn canonical_cache_keys_prevent_delimiter_collisions() {
         let a = canonical_cache_key("modpacks::search", &[("q", "foo&bar=baz"), ("page", "1")]);
-        let b = canonical_cache_key("modpacks::search", &[("q", "foo"), ("bar", "baz"), ("page", "1")]);
+        let b = canonical_cache_key(
+            "modpacks::search",
+            &[("q", "foo"), ("bar", "baz"), ("page", "1")],
+        );
         assert_ne!(a, b);
 
         let c = canonical_cache_key("modpacks::ver", &[("project", "a::b"), ("version", "c")]);

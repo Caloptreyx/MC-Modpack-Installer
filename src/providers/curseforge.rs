@@ -6,8 +6,8 @@
 use super::{
     CACHE_TTL, CLIENT, Category, Filters, GalleryImage, LONG_CACHE_TTL, Loader, ModpackDetails,
     ModpackSummary, ModpackVersion, PackFile, ProjectLink, Provider, ReleaseType, SearchQuery,
-    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, is_https_url_on,
-    non_empty, safe_http_url, sort_game_versions, sorted_loaders, user_error,
+    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, non_empty,
+    safe_http_url, sort_game_versions, sorted_loaders, user_error,
 };
 use axum::http::StatusCode;
 use futures_util::{StreamExt, TryStreamExt};
@@ -296,8 +296,12 @@ fn icon_of(logo: Option<Asset>) -> Option<String> {
 }
 
 fn project_url(project: &Mod) -> String {
-    safe_http_url(project.links.website_url.clone())
-        .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/modpacks/{}", project.slug))
+    safe_http_url(project.links.website_url.clone()).unwrap_or_else(|| {
+        format!(
+            "https://www.curseforge.com/minecraft/modpacks/{}",
+            project.slug
+        )
+    })
 }
 
 fn summarize(project: Mod) -> ModpackSummary {
@@ -420,44 +424,57 @@ pub async fn filters(state: &State, key: &str) -> Result<Filters, anyhow::Error>
     let key = key.to_string();
     state
         .cache
-        .cached("modpacks::curseforge::filters", LONG_CACHE_TTL, || async move {
-            let categories_req = request(&key, "/v1/categories")?.query(&[
-                ("gameId", MINECRAFT_GAME_ID),
-                ("classId", &MODPACKS_CLASS_ID.to_string()),
-            ]);
-            let versions_req = request(&key, "/v1/minecraft/version")?;
-            let (categories, versions): (Envelope<Vec<CfCategory>>, Envelope<Vec<MinecraftVersion>>) =
-                tokio::try_join!(
+        .cached(
+            "modpacks::curseforge::filters",
+            LONG_CACHE_TTL,
+            || async move {
+                let categories_req = request(&key, "/v1/categories")?.query(&[
+                    ("gameId", MINECRAFT_GAME_ID),
+                    ("classId", &MODPACKS_CLASS_ID.to_string()),
+                ]);
+                let versions_req = request(&key, "/v1/minecraft/version")?;
+                let (categories, versions): (
+                    Envelope<Vec<CfCategory>>,
+                    Envelope<Vec<MinecraftVersion>>,
+                ) = tokio::try_join!(
                     fetch_json(categories_req, PLATFORM),
                     fetch_json(versions_req, PLATFORM),
                 )?;
 
-            let mut categories: Vec<Category> = categories
-                .data
-                .into_iter()
-                .filter(|category| category.is_class != Some(true))
-                .map(|category| Category {
-                    id: category.id.to_string(),
-                    name: category.name,
-                })
-                .collect();
-            categories.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut categories: Vec<Category> = categories
+                    .data
+                    .into_iter()
+                    .filter(|category| category.is_class != Some(true))
+                    .map(|category| Category {
+                        id: category.id.to_string(),
+                        name: category.name,
+                    })
+                    .collect();
+                categories.sort_by(|a, b| a.name.cmp(&b.name));
 
-            Ok::<_, anyhow::Error>(Filters {
-                categories,
-                game_versions: sort_game_versions(
-                    versions.data.into_iter().map(|version| version.version_string),
-                ),
-                loaders: Loader::ALL.to_vec(),
-            })
-        })
+                Ok::<_, anyhow::Error>(Filters {
+                    categories,
+                    game_versions: sort_game_versions(
+                        versions
+                            .data
+                            .into_iter()
+                            .map(|version| version.version_string),
+                    ),
+                    loaders: Loader::ALL.to_vec(),
+                })
+            },
+        )
         .await
 }
 
 async fn fetch_mod(key: &str, id: i64) -> Result<Mod, anyhow::Error> {
-    let project: Envelope<Mod> = fetch_json(request(key, &format!("/v1/mods/{id}"))?, PLATFORM).await?;
+    let project: Envelope<Mod> =
+        fetch_json(request(key, &format!("/v1/mods/{id}"))?, PLATFORM).await?;
     if project.data.class_id != Some(MODPACKS_CLASS_ID) {
-        return Err(user_error("this project is not a modpack", StatusCode::NOT_FOUND));
+        return Err(user_error(
+            "this project is not a modpack",
+            StatusCode::NOT_FOUND,
+        ));
     }
     Ok(project.data)
 }
@@ -490,7 +507,11 @@ pub async fn project(state: &State, key: &str, id: &str) -> Result<ModpackDetail
             }
 
             let created = project.date_created;
-            let authors: Vec<String> = project.authors.iter().map(|author| author.name.clone()).collect();
+            let authors: Vec<String> = project
+                .authors
+                .iter()
+                .map(|author| author.name.clone())
+                .collect();
             let gallery = project
                 .screenshots
                 .iter()
@@ -531,7 +552,12 @@ pub async fn project(state: &State, key: &str, id: &str) -> Result<ModpackDetail
         .await
 }
 
+#[cfg(test)]
 fn map_file(file: File) -> ModpackVersion {
+    map_file_with_policy(file, &crate::security::SecurityPolicy::default())
+}
+
+fn map_file_with_policy(file: File, security: &crate::security::SecurityPolicy) -> ModpackVersion {
     let (mut loaders, mut game_versions) = (Vec::new(), Vec::new());
     for value in file.game_versions {
         match Loader::parse(&value) {
@@ -565,16 +591,25 @@ fn map_file(file: File) -> ModpackVersion {
         downloadable: file
             .download_url
             .as_deref()
-            .is_some_and(|url| is_https_url_on(url, PACK_HOSTS)),
+            .is_some_and(|url| security.allows_url(url, PACK_HOSTS)),
         file_name: file.file_name,
         file_size: file.file_length,
     }
 }
 
-pub async fn versions(state: &State, key: &str, project_id: &str) -> Result<Vec<ModpackVersion>, anyhow::Error> {
+pub async fn versions(
+    state: &State,
+    key: &str,
+    project_id: &str,
+) -> Result<Vec<ModpackVersion>, anyhow::Error> {
+    let security = crate::settings::load(state).await?.security;
+    let policy_key = serde_json::to_string(&security)?;
     let id = parse_id(project_id)?;
     let id_str = id.to_string();
-    let cache_key = canonical_cache_key("modpacks::curseforge::versions", &[("project", &id_str)]);
+    let cache_key = canonical_cache_key(
+        "modpacks::curseforge::versions",
+        &[("project", &id_str), ("security", &policy_key)],
+    );
     let key = key.to_string();
     state
         .cache
@@ -619,7 +654,7 @@ pub async fn versions(state: &State, key: &str, project_id: &str) -> Result<Vec<
             let mut versions: Vec<ModpackVersion> = files
                 .into_iter()
                 .filter(|file| file.is_server_pack != Some(true))
-                .map(map_file)
+                .map(|file| map_file_with_policy(file, &security))
                 .collect();
             versions.sort_by_key(|version| std::cmp::Reverse(version.published));
 
@@ -649,24 +684,33 @@ pub async fn version(
     project_id: &str,
     version_id: &str,
 ) -> Result<VersionDetails, anyhow::Error> {
+    let security = crate::settings::load(state).await?.security;
+    let policy_key = serde_json::to_string(&security)?;
     let (project_id, file_id) = (parse_id(project_id)?, parse_id(version_id)?);
     let (project_str, file_str) = (project_id.to_string(), file_id.to_string());
     let cache_key = canonical_cache_key(
         "modpacks::curseforge::version",
-        &[("project", &project_str), ("file", &file_str)],
+        &[
+            ("project", &project_str),
+            ("file", &file_str),
+            ("security", &policy_key),
+        ],
     );
     let key = key.to_string();
     state
         .cache
         .cached(&cache_key, CACHE_TTL, || async move {
-            let changelog_req = request(&key, &format!("/v1/mods/{project_id}/files/{file_id}/changelog"))?;
+            let changelog_req = request(
+                &key,
+                &format!("/v1/mods/{project_id}/files/{file_id}/changelog"),
+            )?;
             let (file, changelog): (File, Envelope<String>) = tokio::try_join!(
                 fetch_file(&key, project_id, file_id),
                 fetch_json(changelog_req, PLATFORM),
             )?;
 
             Ok::<_, anyhow::Error>(VersionDetails {
-                version: map_file(file),
+                version: map_file_with_policy(file, &security),
                 changelog: changelog.data,
                 changelog_format: TextFormat::Html,
             })
@@ -674,11 +718,16 @@ pub async fn version(
         .await
 }
 
-pub async fn pack_file(key: &str, project_id: &str, version_id: &str) -> Result<PackFile, anyhow::Error> {
+pub async fn pack_file(
+    key: &str,
+    project_id: &str,
+    version_id: &str,
+    security: &crate::security::SecurityPolicy,
+) -> Result<PackFile, anyhow::Error> {
     let file = fetch_file(key, parse_id(project_id)?, parse_id(version_id)?).await?;
     let url = file
         .download_url
-        .filter(|url| is_https_url_on(url, PACK_HOSTS))
+        .filter(|url| security.allows_url(url, PACK_HOSTS))
         .ok_or_else(|| {
             user_error(
                 "the author of this modpack does not allow third-party downloads of this version",
@@ -705,6 +754,7 @@ pub async fn pack_file(key: &str, project_id: &str, version_id: &str) -> Result<
 /// returning deduplicated, sorted `(file_ids, mod_ids)` plus the original `(project_id, file_id)` pairs.
 pub fn parse_manifest_ids(
     manifest_bytes: &[u8],
+    security: &crate::security::SecurityPolicy,
 ) -> Result<(Vec<i64>, Vec<i64>, Vec<(i64, i64)>), anyhow::Error> {
     let manifest: CfManifest = serde_json::from_slice(manifest_bytes).map_err(|_| {
         user_error(
@@ -729,9 +779,14 @@ pub fn parse_manifest_ids(
         file_ids.insert(entry.file_id);
         mod_ids.insert(entry.project_id);
         pairs.push((entry.project_id, entry.file_id));
-        if file_ids.len() as i64 > MAX_FILES || mod_ids.len() as i64 > MAX_FILES {
+        if file_ids.len() as u64 > security.panel_max_curseforge_files
+            || mod_ids.len() as u64 > security.panel_max_curseforge_files
+        {
             return Err(user_error(
-                format!("modpack manifest exceeds the maximum of {MAX_FILES} CurseForge files"),
+                format!(
+                    "modpack manifest exceeds the maximum of {} CurseForge files",
+                    security.panel_max_curseforge_files
+                ),
                 StatusCode::BAD_REQUEST,
             ));
         }
@@ -744,10 +799,13 @@ pub fn parse_manifest_ids(
     ))
 }
 
-fn sanitize_batch_file(file: BatchFile) -> ResolvedCfFile {
+fn sanitize_batch_file(
+    file: BatchFile,
+    security: &crate::security::SecurityPolicy,
+) -> ResolvedCfFile {
     let download_url = file
         .download_url
-        .filter(|url| is_https_url_on(url, PACK_HOSTS));
+        .filter(|url| security.allows_url(url, PACK_HOSTS));
     let hashes = file
         .hashes
         .into_iter()
@@ -773,8 +831,9 @@ fn sanitize_batch_file(file: BatchFile) -> ResolvedCfFile {
 pub async fn resolve_manifest(
     key: Option<&str>,
     manifest_bytes: &[u8],
+    security: &crate::security::SecurityPolicy,
 ) -> Result<ResolvedCurseforgeData, anyhow::Error> {
-    let (file_ids, mod_ids, pairs) = parse_manifest_ids(manifest_bytes)?;
+    let (file_ids, mod_ids, pairs) = parse_manifest_ids(manifest_bytes, security)?;
     if file_ids.is_empty() {
         return Ok(ResolvedCurseforgeData::default());
     }
@@ -793,7 +852,7 @@ pub async fn resolve_manifest(
             let response: Envelope<Vec<BatchFile>> =
                 fetch_json(post_request(key, "/v1/mods/files")?.json(&body), PLATFORM).await?;
             for file in response.data {
-                let sanitized = sanitize_batch_file(file);
+                let sanitized = sanitize_batch_file(file, security);
                 resolved.insert(sanitized.id.to_string(), sanitized);
             }
         }
@@ -849,7 +908,12 @@ pub async fn verify_key(key: &str) -> Result<(), anyhow::Error> {
         .header("x-api-key", api_key_header(key)?)
         .send()
         .await
-        .map_err(|err| user_error(format!("CurseForge is unreachable: {err}"), StatusCode::BAD_GATEWAY))?;
+        .map_err(|err| {
+            user_error(
+                format!("CurseForge is unreachable: {err}"),
+                StatusCode::BAD_GATEWAY,
+            )
+        })?;
 
     match response.status() {
         status if status.is_success() => Ok(()),
@@ -881,7 +945,9 @@ mod tests {
             file_length: 10,
             download_count: 3.0,
             download_url: Some("https://media.forgecdn.net/files/1/2/Pack-1.2.3.zip".into()),
-            game_versions: ["1.20.1", "NeoForge", "Forge", "Client", "Server"].map(String::from).to_vec(),
+            game_versions: ["1.20.1", "NeoForge", "Forge", "Client", "Server"]
+                .map(String::from)
+                .to_vec(),
             is_server_pack: None,
         });
         assert_eq!(version.loaders, [Loader::Forge, Loader::Neoforge]);
@@ -894,9 +960,13 @@ mod tests {
     #[test]
     fn pack_hosts_include_media_forgecdn() {
         assert!(PACK_HOSTS.contains(&"media.forgecdn.net"));
-        assert!(is_https_url_on("https://media.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
-        assert!(is_https_url_on("https://edge.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
-        assert!(is_https_url_on("https://mediafilez.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+        let security = crate::security::SecurityPolicy::default();
+        assert!(security.allows_url("https://media.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+        assert!(security.allows_url("https://edge.forgecdn.net/files/1/2/pack.zip", PACK_HOSTS));
+        assert!(security.allows_url(
+            "https://mediafilez.forgecdn.net/files/1/2/pack.zip",
+            PACK_HOSTS
+        ));
     }
 
     #[test]
@@ -925,36 +995,50 @@ mod tests {
                 {"projectID": 300, "fileID": 30, "required": false}
             ]
         }"#;
-        let (file_ids, mod_ids, pairs) = parse_manifest_ids(raw).unwrap();
+        let security = crate::security::SecurityPolicy::default();
+        let (file_ids, mod_ids, pairs) = parse_manifest_ids(raw, &security).unwrap();
         assert_eq!(file_ids, [10, 20]);
         assert_eq!(mod_ids, [100, 200]);
         assert_eq!(pairs, [(200, 20), (100, 10), (100, 10)]);
 
-        assert!(parse_manifest_ids(br#"{"files":[{"projectID":0,"fileID":1}]}"#).is_err());
-        assert!(parse_manifest_ids(br#"{"files":[{"projectID":1,"fileID":-5}]}"#).is_err());
-        assert!(parse_manifest_ids(b"not-json").is_err());
+        assert!(
+            parse_manifest_ids(br#"{"files":[{"projectID":0,"fileID":1}]}"#, &security).is_err()
+        );
+        assert!(
+            parse_manifest_ids(br#"{"files":[{"projectID":1,"fileID":-5}]}"#, &security).is_err()
+        );
+        assert!(parse_manifest_ids(b"not-json", &security).is_err());
+        let limited = crate::security::SecurityPolicy {
+            panel_max_curseforge_files: 1,
+            ..Default::default()
+        };
+        assert!(parse_manifest_ids(raw, &limited).is_err());
     }
 
     #[test]
     fn sanitize_batch_file_drops_non_cdn_urls_and_unknown_hashes() {
-        let safe = sanitize_batch_file(BatchFile {
-            id: 42,
-            mod_id: 7,
-            file_name: "mod.jar".into(),
-            hashes: vec![
-                FileHash {
-                    algo: 1,
-                    value: "  ABCDEF  ".into(),
-                },
-                FileHash {
-                    algo: 99,
-                    value: "ignored".into(),
-                },
-            ],
-            download_url: Some("https://edge.forgecdn.net/files/1/2/mod.jar".into()),
-            game_versions: vec!["1.21.1".into()],
-            file_fingerprint: Some(12345),
-        });
+        let security = crate::security::SecurityPolicy::default();
+        let safe = sanitize_batch_file(
+            BatchFile {
+                id: 42,
+                mod_id: 7,
+                file_name: "mod.jar".into(),
+                hashes: vec![
+                    FileHash {
+                        algo: 1,
+                        value: "  ABCDEF  ".into(),
+                    },
+                    FileHash {
+                        algo: 99,
+                        value: "ignored".into(),
+                    },
+                ],
+                download_url: Some("https://edge.forgecdn.net/files/1/2/mod.jar".into()),
+                game_versions: vec!["1.21.1".into()],
+                file_fingerprint: Some(12345),
+            },
+            &security,
+        );
         assert_eq!(
             safe.download_url.as_deref(),
             Some("https://edge.forgecdn.net/files/1/2/mod.jar")
@@ -967,15 +1051,18 @@ mod tests {
             }]
         );
 
-        let evil = sanitize_batch_file(BatchFile {
-            id: 43,
-            mod_id: 7,
-            file_name: "evil.jar".into(),
-            hashes: vec![],
-            download_url: Some("https://attacker.example/evil.jar".into()),
-            game_versions: vec![],
-            file_fingerprint: None,
-        });
+        let evil = sanitize_batch_file(
+            BatchFile {
+                id: 43,
+                mod_id: 7,
+                file_name: "evil.jar".into(),
+                hashes: vec![],
+                download_url: Some("https://attacker.example/evil.jar".into()),
+                game_versions: vec![],
+                file_fingerprint: None,
+            },
+            &security,
+        );
         assert_eq!(evil.download_url, None);
     }
 }

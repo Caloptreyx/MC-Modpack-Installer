@@ -97,6 +97,20 @@ dev environment); see the
   - allow or forbid clean installs
   - the installer docker image (default `python:3.13-slim`; any glibc image with Python 3.12+)
   - additional client-only mods to remove, as mod ids or filename globs
+- **Security** (administrators with `modpacks.manage` only):
+  - independently configure HTTPS-only downloads, TLS verification, non-global IP blocking,
+    host allowlists, URL credentials, standard ports and sensitive-header stripping on redirects
+  - configure required mod hashes, hash verification and declared file-size verification
+  - adjust manifest/mod metadata/API response byte limits, extracted archive bytes and file count,
+    decompression ratio and its byte threshold, request/loader timeouts and redirect count
+  - adjust panel-side manifest, archive, ZIP central directory and CurseForge file limits,
+    plus archive request/connect/read timeouts and redirects; URL policies also apply to
+    panel-side archive validation and CurseForge download metadata
+  - all protections default to their existing secure values; omitted settings retain defaults
+  - **Networks using non-global addresses**: turn off **Block non-global IP addresses** and save before retrying.
+    Keep the other checks enabled. Relaxing policies can expose the container and network to
+    malicious packs. Path traversal, symlink, secret and execution isolation remain mandatory.
+    Limits are positive integers (byte sizes are entered in bytes).
 
 Permissions:
 
@@ -122,7 +136,7 @@ previous modpack's files.
 - `GET|PUT /api/admin/extensions/dev.caloptreyx.modpacks/settings`
 - `POST /api/admin/extensions/dev.caloptreyx.modpacks/curseforge/verify` `{ api_key? }`
 
-Download URLs are always resolved on the backend. The install script only fetches pack files from
+Download URLs are always resolved on the backend. By default, the install script only fetches pack files from
 the Modrinth CDN, the modrinth.index.json host allowlist and the CurseForge CDN. Modpack
 installations are logged as the `server:modpacks.install` activity.
 

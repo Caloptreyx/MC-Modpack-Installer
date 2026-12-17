@@ -26,6 +26,7 @@ import platform
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -88,6 +89,27 @@ MAX_EXTRACT_FILES = 20_000
 MAX_DECOMPRESSION_RATIO = 100
 RATIO_CHECK_MIN_BYTES = 16 * 1024 * 1024
 INSTALLER_TIMEOUT_SECONDS = 600
+
+# Only panel administrators supply this policy; never read it from server files.
+# Missing fields retain the historical secure defaults.
+SECURITY = json.loads(os.environ.get("MPI_SECURITY", "{}"))
+for _limit in (
+    "MAX_MANIFEST_BYTES", "MAX_MOD_METADATA_BYTES", "MAX_RESPONSE_BYTES",
+    "MAX_EXTRACT_BYTES", "MAX_EXTRACT_FILES", "MAX_DECOMPRESSION_RATIO",
+    "RATIO_CHECK_MIN_BYTES", "INSTALLER_TIMEOUT_SECONDS",
+):
+    if _limit.lower() in SECURITY:
+        _value = SECURITY[_limit.lower()]
+        if type(_value) is not int or not 1 <= _value <= 1_099_511_627_776:
+            raise ValueError(f"invalid security limit: {_limit}")
+        globals()[_limit] = _value
+REQUEST_TIMEOUT_SECONDS = SECURITY.get("request_timeout_seconds", 120)
+if type(REQUEST_TIMEOUT_SECONDS) is not int or not 1 <= REQUEST_TIMEOUT_SECONDS <= 1_099_511_627_776:
+    raise ValueError("invalid request timeout")
+
+
+def policy_enabled(name):
+    return SECURITY.get(name, True) is not False
 
 # Download hosts allowed inside a .mrpack (Modrinth modpack format specification).
 MRPACK_HOSTS = ("cdn.modrinth.com", "github.com", "raw.githubusercontent.com", "gitlab.com")
@@ -262,18 +284,19 @@ def host_allowed(url, hosts):
         return False
     host = (parsed.hostname or "").lower()
     if (
-        parsed.scheme != "https"
+        parsed.scheme not in (("https",) if policy_enabled("require_https") else ("https", "http"))
         or not host
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in (None, 443)
+        or (policy_enabled("block_url_credentials") and (parsed.username is not None or parsed.password is not None))
+        or (policy_enabled("restrict_ports") and port not in (None, 443 if parsed.scheme == "https" else 80))
     ):
         return False
-    return any(host == h or host.endswith("." + h) for h in hosts)
+    return not policy_enabled("enforce_host_allowlist") or any(host == h or host.endswith("." + h) for h in hosts)
 
 
 def is_blocked_ip(ip_str):
     addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    if not policy_enabled("block_non_global_ips"):
+        return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         addr = addr.ipv4_mapped
     return (
@@ -288,21 +311,21 @@ def is_blocked_ip(ip_str):
 
 
 def validate_url(url, allowed_hosts=None, resolve_dns=True):
-    """Validates an HTTPS URL against scheme, host allowlist and resolved IP blocklist."""
+    """Validates a download URL against the administrator's network policy."""
     try:
         parsed = urllib.parse.urlparse(url)
         port = parsed.port
     except ValueError as err:
         raise SecurityError(f"malformed URL: {url!r}") from err
 
-    if parsed.scheme != "https":
+    if parsed.scheme not in (("https",) if policy_enabled("require_https") else ("https", "http")):
         raise SecurityError(f"blocked non-HTTPS URL scheme: {parsed.scheme!r}")
     host = (parsed.hostname or "").lower()
     if not host:
         raise SecurityError("URL has no hostname")
-    if parsed.username is not None or parsed.password is not None:
+    if policy_enabled("block_url_credentials") and (parsed.username is not None or parsed.password is not None):
         raise SecurityError(f"URL must not contain credentials: {host}")
-    if port not in (None, 443):
+    if policy_enabled("restrict_ports") and port not in (None, 443 if parsed.scheme == "https" else 80):
         raise SecurityError(f"blocked non-standard HTTPS port {port} on {host}")
     if allowed_hosts is not None and not host_allowed(url, allowed_hosts):
         raise SecurityError(f"download host is not allowed: {host}")
@@ -317,7 +340,7 @@ def validate_url(url, allowed_hosts=None, resolve_dns=True):
 
     if resolve_dns:
         try:
-            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except OSError as err:
             raise urllib.error.URLError(err) from err
         if not infos:
@@ -334,23 +357,53 @@ class RejectNonHTTPSHandler(urllib.request.BaseHandler):
 
     def default_open(self, req):
         scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
-        if scheme != "https":
+        if scheme not in (("https",) if policy_enabled("require_https") else ("https", "http")):
             raise SecurityError(f"blocked non-HTTPS URL scheme: {scheme!r}")
         return None
 
 
 class SafeHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, allowed_hosts):
-        super().__init__()
+        context = ssl.create_default_context()
+        if not policy_enabled("verify_tls"):
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        super().__init__(context=context)
         self.allowed_hosts = allowed_hosts
 
     def https_open(self, req):
         validate_url(req.full_url, allowed_hosts=self.allowed_hosts)
+        prepare_url_credentials(req)
         return super().https_open(req)
 
 
+class SafeHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, allowed_hosts):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def http_open(self, req):
+        validate_url(req.full_url, allowed_hosts=self.allowed_hosts)
+        prepare_url_credentials(req)
+        return super().http_open(req)
+
+
+def prepare_url_credentials(req):
+    """Translate explicitly allowed URL userinfo into HTTP Basic authentication."""
+    parsed = urllib.parse.urlsplit(req.full_url)
+    if parsed.username is None:
+        return
+    credentials = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
+    req.add_header("Authorization", "Basic " + base64.b64encode(credentials.encode()).decode("ascii"))
+    netloc = parsed.netloc.rsplit("@", 1)[1]
+    req.full_url = urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
+    req.remove_header("Host")
+    req.add_unredirected_header("Host", netloc)
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    max_redirections = 10
+    max_redirections = SECURITY.get("max_redirects", 10)
+    max_repeats = SECURITY.get("max_redirect_repeats", 4)
 
     def __init__(self, allowed_hosts):
         self.allowed_hosts = allowed_hosts
@@ -359,7 +412,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         target = urllib.parse.urljoin(req.full_url, newurl)
         validate_url(target, allowed_hosts=self.allowed_hosts)
         new_req = super().redirect_request(req, fp, code, msg, headers, target)
-        if new_req is not None and host_of(target) != host_of(req.full_url):
+        if new_req is not None and policy_enabled("strip_sensitive_headers") and host_of(target) != host_of(req.full_url):
             for header_dict in (new_req.headers, new_req.unredirected_hdrs):
                 for key in list(header_dict.keys()):
                     if key.lower() in SENSITIVE_HEADERS:
@@ -368,18 +421,20 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def build_safe_opener(allowed_hosts=ALLOWED_REDIRECT_HOSTS):
-    """Builds an OpenerDirector that only permits validated HTTPS requests and redirects."""
+    """Builds an opener enforcing network policy on every request and redirect."""
     opener = urllib.request.OpenerDirector()
     opener.add_handler(RejectNonHTTPSHandler())
     opener.add_handler(SafeHTTPSHandler(allowed_hosts))
+    if not policy_enabled("require_https"):
+        opener.add_handler(SafeHTTPHandler(allowed_hosts))
     opener.add_handler(SafeRedirectHandler(allowed_hosts))
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     return opener
 
 
-def request(url, data=None, headers=None, method=None, timeout=120, allowed_hosts=API_HOSTS):
-    """Performs a validated HTTPS request with retries on transient failures."""
+def request(url, data=None, headers=None, method=None, timeout=None, allowed_hosts=API_HOSTS):
+    """Performs a policy-validated request with retries on transient failures."""
     all_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     all_headers.update(headers or {})
     body = None
@@ -394,7 +449,7 @@ def request(url, data=None, headers=None, method=None, timeout=120, allowed_host
     for attempt in range(1, 7):
         try:
             req = urllib.request.Request(url, data=body, headers=all_headers, method=method)
-            with opener.open(req, timeout=timeout) as response:
+            with opener.open(req, timeout=timeout if timeout is not None else REQUEST_TIMEOUT_SECONDS) as response:
                 chunks_out = []
                 total = 0
                 while True:
@@ -445,9 +500,9 @@ def download(
     require_hash=False,
     cancel_event=None,
 ):
-    """Downloads `url` to `destination` and verifies all provided `hashes` and `size`."""
+    """Downloads a file and applies the administrator's hash and size verification policy."""
     effective_hashes = {alg: exp for alg, exp in (hashes or {}).items() if exp}
-    if require_hash and not effective_hashes:
+    if require_hash and policy_enabled("require_hashes") and not effective_hashes:
         raise SecurityError(f"no cryptographic hash provided for {destination.name}")
 
     validate_url(url, allowed_hosts=allowed_hosts, resolve_dns=False)
@@ -463,7 +518,7 @@ def download(
             raise InstallError(f"download of {destination.name} cancelled")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with opener.open(req, timeout=120) as response, open(partial, "wb") as out:
+            with opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as response, open(partial, "wb") as out:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise InstallError(f"download of {destination.name} cancelled")
@@ -478,9 +533,9 @@ def download(
             received = partial.stat().st_size
             if announced and announced.isdigit() and received != int(announced):
                 raise InstallError(f"download of {destination.name} was cut short: got {received} of {announced} bytes")
-            if size and received != size:
+            if policy_enabled("verify_sizes") and size and received != size:
                 raise InstallError(f"size mismatch for {destination.name}: expected {size} bytes, got {received}")
-            for algorithm, expected in effective_hashes.items():
+            for algorithm, expected in (effective_hashes.items() if policy_enabled("verify_hashes") else ()):
                 actual = file_hash(partial, algorithm)
                 if actual.lower() != expected.lower():
                     raise InstallError(f"{algorithm} mismatch for {destination.name}: expected {expected}, got {actual}")
@@ -819,7 +874,7 @@ def parse_modrinth(archive):
             for alg in ("sha512", "sha256", "sha1", "md5")
             if raw_hashes.get(alg) and str(raw_hashes[alg]).strip()
         }
-        if not verified:
+        if policy_enabled("require_hashes") and not verified:
             raise InstallError(f"{rel} has no cryptographic hash in modrinth.index.json")
         project_id, version_id = modrinth_ids(urls)
         files.append(PackFile(rel, urls, verified, str(rel), "modrinth", project_id, version_id))
@@ -1017,7 +1072,7 @@ def parse_curseforge(archive):
                 }
             )
             continue
-        if not hashes:
+        if policy_enabled("require_hashes") and not hashes:
             raise InstallError(f"{filename} has no cryptographic hash from CurseForge")
         files.append(
             PackFile(target, [url], hashes, filename, "curseforge", str(entry["projectID"]), str(entry["fileID"]))

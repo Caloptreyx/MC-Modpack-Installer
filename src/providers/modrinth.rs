@@ -3,8 +3,8 @@
 use super::{
     CACHE_TTL, CLIENT, Category, Filters, GalleryImage, LONG_CACHE_TTL, Loader, ModpackDetails,
     ModpackSummary, ModpackVersion, PackFile, ProjectLink, Provider, ReleaseType, SearchQuery,
-    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, is_https_url_on,
-    non_empty, safe_http_url, sort_game_versions, sorted_loaders, user_error,
+    SortMode, TextFormat, VersionDetails, canonical_cache_key, fetch_json, non_empty,
+    safe_http_url, sort_game_versions, sorted_loaders, user_error,
 };
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -374,12 +374,18 @@ pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::
             )
             .await?;
             if project.project_type != "modpack" {
-                return Err(user_error("this project is not a modpack", StatusCode::NOT_FOUND));
+                return Err(user_error(
+                    "this project is not a modpack",
+                    StatusCode::NOT_FOUND,
+                ));
             }
 
             let authors = match &project.organization {
                 Some(organization) => fetch_json::<Organization>(
-                    CLIENT.get(format!("{API}/v3/organization/{}", urlencoding(organization))),
+                    CLIENT.get(format!(
+                        "{API}/v3/organization/{}",
+                        urlencoding(organization)
+                    )),
                     PLATFORM,
                 )
                 .await
@@ -393,7 +399,10 @@ pub async fn project(state: &State, id: &str) -> Result<ModpackDetails, anyhow::
                     .await
                     .unwrap_or_default();
                     members.sort_by_key(|member| member.ordering);
-                    members.into_iter().map(|member| member.user.username).collect()
+                    members
+                        .into_iter()
+                        .map(|member| member.user.username)
+                        .collect()
                 }
             };
 
@@ -480,13 +489,21 @@ fn primary_file(files: &[VersionFile]) -> Option<&VersionFile> {
         .or_else(|| files.iter().find(|file| file.filename.ends_with(".mrpack")))
 }
 
+#[cfg(test)]
 fn map_version(version: Version) -> ModpackVersion {
+    map_version_with_policy(version, &crate::security::SecurityPolicy::default())
+}
+
+fn map_version_with_policy(
+    version: Version,
+    security: &crate::security::SecurityPolicy,
+) -> ModpackVersion {
     let (file_name, file_size, downloadable) = primary_file(&version.files)
         .map(|file| {
             (
                 file.filename.clone(),
                 file.size,
-                is_https_url_on(&file.url, PACK_HOSTS),
+                security.allows_url(&file.url, PACK_HOSTS),
             )
         })
         .unwrap_or_default();
@@ -514,19 +531,33 @@ fn map_version(version: Version) -> ModpackVersion {
     }
 }
 
-pub async fn versions(state: &State, project_id: &str) -> Result<Vec<ModpackVersion>, anyhow::Error> {
+pub async fn versions(
+    state: &State,
+    project_id: &str,
+) -> Result<Vec<ModpackVersion>, anyhow::Error> {
+    let security = crate::settings::load(state).await?.security;
+    let policy_key = serde_json::to_string(&security)?;
     let project_id = project_id.to_string();
-    let cache_key = canonical_cache_key("modpacks::modrinth::versions", &[("project", &project_id)]);
+    let cache_key = canonical_cache_key(
+        "modpacks::modrinth::versions",
+        &[("project", &project_id), ("security", &policy_key)],
+    );
     state
         .cache
         .cached(&cache_key, CACHE_TTL, || async move {
             let versions: Vec<Version> = fetch_json(
-                CLIENT.get(format!("{API}/v2/project/{}/version", urlencoding(&project_id))),
+                CLIENT.get(format!(
+                    "{API}/v2/project/{}/version",
+                    urlencoding(&project_id)
+                )),
                 PLATFORM,
             )
             .await?;
 
-            let mut versions: Vec<ModpackVersion> = versions.into_iter().map(map_version).collect();
+            let mut versions: Vec<ModpackVersion> = versions
+                .into_iter()
+                .map(|version| map_version_with_policy(version, &security))
+                .collect();
             versions.sort_by_key(|version| std::cmp::Reverse(version.published));
 
             Ok::<_, anyhow::Error>(versions)
@@ -554,10 +585,16 @@ pub async fn version(
     project_id: &str,
     version_id: &str,
 ) -> Result<VersionDetails, anyhow::Error> {
+    let security = crate::settings::load(state).await?.security;
+    let policy_key = serde_json::to_string(&security)?;
     let (project_id, version_id) = (project_id.to_string(), version_id.to_string());
     let cache_key = canonical_cache_key(
         "modpacks::modrinth::version",
-        &[("project", &project_id), ("version", &version_id)],
+        &[
+            ("project", &project_id),
+            ("version", &version_id),
+            ("security", &policy_key),
+        ],
     );
     state
         .cache
@@ -566,7 +603,7 @@ pub async fn version(
             let changelog = version.changelog.take().unwrap_or_default();
 
             Ok::<_, anyhow::Error>(VersionDetails {
-                version: map_version(version),
+                version: map_version_with_policy(version, &security),
                 changelog,
                 changelog_format: TextFormat::Markdown,
             })
@@ -574,7 +611,11 @@ pub async fn version(
         .await
 }
 
-pub async fn pack_file(project_id: &str, version_id: &str) -> Result<PackFile, anyhow::Error> {
+pub async fn pack_file(
+    project_id: &str,
+    version_id: &str,
+    security: &crate::security::SecurityPolicy,
+) -> Result<PackFile, anyhow::Error> {
     let version = fetch_version(project_id, version_id).await?;
     let file = primary_file(&version.files).ok_or_else(|| {
         user_error(
@@ -582,7 +623,7 @@ pub async fn pack_file(project_id: &str, version_id: &str) -> Result<PackFile, a
             StatusCode::UNPROCESSABLE_ENTITY,
         )
     })?;
-    if !is_https_url_on(&file.url, PACK_HOSTS) {
+    if !security.allows_url(&file.url, PACK_HOSTS) {
         return Err(user_error(
             "the modpack file is not hosted on the Modrinth CDN",
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -613,10 +654,21 @@ mod tests {
 
     #[test]
     fn client_only_needs_every_environment_to_be_client_side() {
-        let env = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let env = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
         assert!(is_client_only(&env(&["client_only"]), Some("unsupported")));
-        assert!(!is_client_only(&env(&["client_only", "dedicated_server_only"]), Some("unsupported")));
-        assert!(!is_client_only(&env(&["client_and_server"]), Some("required")));
+        assert!(!is_client_only(
+            &env(&["client_only", "dedicated_server_only"]),
+            Some("unsupported")
+        ));
+        assert!(!is_client_only(
+            &env(&["client_and_server"]),
+            Some("required")
+        ));
         assert!(is_client_only(&[], Some("unsupported")));
         assert!(!is_client_only(&[], None));
     }

@@ -6,6 +6,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 /// Settings as shown to administrators; the CurseForge API key is write-only.
 #[derive(ToSchema, Serialize)]
 pub struct AdminSettings {
+    security: crate::security::SecurityPolicy,
     modrinth_enabled: bool,
     curseforge_enabled: bool,
     curseforge_configured: bool,
@@ -19,6 +20,7 @@ pub struct AdminSettings {
 impl From<&crate::settings::ExtensionSettingsData> for AdminSettings {
     fn from(settings: &crate::settings::ExtensionSettingsData) -> Self {
         Self {
+            security: settings.security.clone(),
             modrinth_enabled: settings.modrinth_enabled,
             curseforge_enabled: settings.curseforge_enabled,
             curseforge_configured: settings
@@ -84,6 +86,9 @@ mod put {
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
+        #[serde(default)]
+        #[garde(skip)]
+        security: Option<crate::security::SecurityPolicy>,
         #[garde(skip)]
         modrinth_enabled: bool,
         #[garde(skip)]
@@ -140,10 +145,23 @@ mod put {
         }
 
         let installer_image = data.installer_image.trim().to_string();
+        if data
+            .security
+            .as_ref()
+            .is_some_and(|policy| !policy.is_valid())
+        {
+            return ApiResponse::error(
+                "security limits must be integers between 1 and 1099511627776",
+            )
+            .with_status(StatusCode::BAD_REQUEST)
+            .ok();
+        }
         if installer_image.is_empty() || installer_image.chars().any(char::is_whitespace) {
-            return ApiResponse::error("the installer image must be non-empty and must not contain whitespace")
-                .with_status(StatusCode::BAD_REQUEST)
-                .ok();
+            return ApiResponse::error(
+                "the installer image must be non-empty and must not contain whitespace",
+            )
+            .with_status(StatusCode::BAD_REQUEST)
+            .ok();
         }
 
         let new_api_key = match data.curseforge_api_key {
@@ -189,6 +207,9 @@ mod put {
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
         extension.modrinth_enabled = data.modrinth_enabled;
+        if let Some(security) = data.security {
+            extension.security = security;
+        }
         extension.curseforge_enabled = data.curseforge_enabled;
         if let Some(key) = new_api_key {
             extension.curseforge_api_key = key;
@@ -211,6 +232,7 @@ mod put {
                 "modpacks:settings.update",
                 serde_json::json!({
                     "modrinth_enabled": response.modrinth_enabled,
+                    "security": response.security,
                     "curseforge_enabled": response.curseforge_enabled,
                     "curseforge_api_key_changed": key_changed,
                     "allow_clean_install": response.allow_clean_install,

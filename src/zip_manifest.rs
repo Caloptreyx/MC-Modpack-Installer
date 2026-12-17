@@ -6,12 +6,11 @@
 //! Wings into a tempfile) and remote HTTPS archives via HTTP `Range` requests with a
 //! bounded full-stream fallback when the CDN ignores `Range`.
 
-use crate::providers::{is_https_url_on, user_error};
+use crate::{providers::user_error, security::SecurityPolicy};
 use axum::http::StatusCode;
 use flate2::read::DeflateDecoder;
 use futures_util::StreamExt;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -22,14 +21,7 @@ const CD_ENTRY_SIG: u32 = 0x0201_4b50;
 const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 
 const MAX_EOCD_SCAN: u64 = 65_557;
-const MAX_CD_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Upper bound on archive sizes streamed into a temporary file when reading uploads or
-/// when a remote CDN does not honor HTTP Range requests.
-pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
-
-static ARCHIVE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+fn archive_client(policy: &SecurityPolicy) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .user_agent(concat!(
             "Caloptreyx/MC-Modpack-Installer/",
@@ -37,12 +29,12 @@ static ARCHIVE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
             " (Calagopus extension dev.caloptreyx.modpacks)"
         ))
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(180))
+        .connect_timeout(Duration::from_secs(policy.panel_connect_timeout_seconds))
+        .read_timeout(Duration::from_secs(policy.panel_read_timeout_seconds))
+        .timeout(Duration::from_secs(policy.panel_request_timeout_seconds))
+        .danger_accept_invalid_certs(!policy.verify_tls)
         .build()
-        .expect("failed to build archive http client")
-});
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestLookup {
@@ -94,6 +86,7 @@ fn locate_central_directory<F>(
     tail: &[u8],
     tail_offset: u64,
     file_size: u64,
+    policy: &SecurityPolicy,
     mut read_exact_at: F,
 ) -> Result<CentralDirRange, anyhow::Error>
 where
@@ -130,9 +123,8 @@ where
     if (cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64) && eocd_pos >= 20 {
         let locator_pos = eocd_pos - 20;
         if read_u32_le(tail, locator_pos) == Some(ZIP64_LOCATOR_SIG) {
-            let zip64_eocd_offset = read_u64_le(tail, locator_pos + 8).ok_or_else(|| {
-                user_error("corrupt ZIP64 locator", StatusCode::BAD_REQUEST)
-            })?;
+            let zip64_eocd_offset = read_u64_le(tail, locator_pos + 8)
+                .ok_or_else(|| user_error("corrupt ZIP64 locator", StatusCode::BAD_REQUEST))?;
             let zip64_bytes = if zip64_eocd_offset >= tail_offset
                 && zip64_eocd_offset.saturating_add(56) <= file_size
             {
@@ -142,7 +134,10 @@ where
                 read_exact_at(zip64_eocd_offset, 56)?
             };
             if zip64_bytes.len() < 56 || read_u32_le(&zip64_bytes, 0) != Some(ZIP64_EOCD_SIG) {
-                return Err(user_error("corrupt ZIP64 central directory", StatusCode::BAD_REQUEST));
+                return Err(user_error(
+                    "corrupt ZIP64 central directory",
+                    StatusCode::BAD_REQUEST,
+                ));
             }
             cd_size = read_u64_le(&zip64_bytes, 40).unwrap_or(0);
             cd_offset = read_u64_le(&zip64_bytes, 48).unwrap_or(0);
@@ -150,8 +145,10 @@ where
     }
 
     if cd_size == 0
-        || cd_size > MAX_CD_BYTES
-        || cd_offset.checked_add(cd_size).is_none_or(|end| end > file_size)
+        || cd_size > policy.panel_max_central_directory_bytes
+        || cd_offset
+            .checked_add(cd_size)
+            .is_none_or(|end| end > file_size)
     {
         return Err(user_error(
             "could not read the ZIP central directory",
@@ -213,7 +210,8 @@ fn find_manifest_entry(cd: &[u8], mode: ManifestLookup) -> Option<ZipCentralEntr
                         if header_id == 0x0001 {
                             let mut pos = ex;
                             if uncompressed_size == u32::MAX as u64 && pos + 8 <= field_end {
-                                uncompressed_size = read_u64_le(cd, pos).unwrap_or(uncompressed_size);
+                                uncompressed_size =
+                                    read_u64_le(cd, pos).unwrap_or(uncompressed_size);
                                 pos += 8;
                             }
                             if compressed_size == u32::MAX as u64 && pos + 8 <= field_end {
@@ -250,10 +248,14 @@ fn find_manifest_entry(cd: &[u8], mode: ManifestLookup) -> Option<ZipCentralEntr
     fallback
 }
 
-fn decompress_entry(method: u16, compressed: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
+fn decompress_entry(
+    method: u16,
+    compressed: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<Vec<u8>, anyhow::Error> {
     match method {
         0 => {
-            if compressed.len() as u64 > MAX_MANIFEST_BYTES {
+            if compressed.len() as u64 > policy.panel_max_manifest_bytes {
                 return Err(user_error(
                     "modpack manifest exceeds maximum allowed size",
                     StatusCode::BAD_REQUEST,
@@ -263,7 +265,7 @@ fn decompress_entry(method: u16, compressed: &[u8]) -> Result<Vec<u8>, anyhow::E
         }
         8 => {
             let mut decoder = DeflateDecoder::new(Cursor::new(compressed))
-                .take(MAX_MANIFEST_BYTES + 1);
+                .take(policy.panel_max_manifest_bytes + 1);
             let mut out = Vec::new();
             decoder.read_to_end(&mut out).map_err(|_| {
                 user_error(
@@ -271,7 +273,7 @@ fn decompress_entry(method: u16, compressed: &[u8]) -> Result<Vec<u8>, anyhow::E
                     StatusCode::BAD_REQUEST,
                 )
             })?;
-            if out.len() as u64 > MAX_MANIFEST_BYTES {
+            if out.len() as u64 > policy.panel_max_manifest_bytes {
                 return Err(user_error(
                     "modpack manifest exceeds maximum allowed size",
                     StatusCode::BAD_REQUEST,
@@ -286,15 +288,28 @@ fn decompress_entry(method: u16, compressed: &[u8]) -> Result<Vec<u8>, anyhow::E
     }
 }
 
-fn validate_entry_bounds(entry: &ZipCentralEntry, file_size: u64) -> Result<(), anyhow::Error> {
-    if entry.uncompressed_size > MAX_MANIFEST_BYTES || entry.compressed_size > MAX_MANIFEST_BYTES {
+fn validate_entry_bounds(
+    entry: &ZipCentralEntry,
+    file_size: u64,
+    policy: &SecurityPolicy,
+) -> Result<(), anyhow::Error> {
+    if entry.uncompressed_size > policy.panel_max_manifest_bytes
+        || entry.compressed_size > policy.panel_max_manifest_bytes
+    {
         return Err(user_error(
             "modpack manifest exceeds maximum allowed size",
             StatusCode::BAD_REQUEST,
         ));
     }
-    if entry.local_header_offset.checked_add(30).is_none_or(|end| end > file_size) {
-        return Err(user_error("corrupt ZIP entry header", StatusCode::BAD_REQUEST));
+    if entry
+        .local_header_offset
+        .checked_add(30)
+        .is_none_or(|end| end > file_size)
+    {
+        return Err(user_error(
+            "corrupt ZIP entry header",
+            StatusCode::BAD_REQUEST,
+        ));
     }
     Ok(())
 }
@@ -304,6 +319,7 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_size: u64,
     mode: ManifestLookup,
+    policy: &SecurityPolicy,
 ) -> Result<ExtractedManifest, anyhow::Error> {
     let tail_size = file_size.min(MAX_EOCD_SCAN) as usize;
     if tail_size < 22 {
@@ -317,8 +333,11 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
     let mut tail = vec![0u8; tail_size];
     reader.read_exact(&mut tail)?;
 
-    let cd_range = locate_central_directory(&tail, tail_offset, file_size, |off, len| {
-        if off.checked_add(len as u64).is_none_or(|end| end > file_size) {
+    let cd_range = locate_central_directory(&tail, tail_offset, file_size, policy, |off, len| {
+        if off
+            .checked_add(len as u64)
+            .is_none_or(|end| end > file_size)
+        {
             return Err(user_error("corrupt ZIP64 header", StatusCode::BAD_REQUEST));
         }
         reader.seek(SeekFrom::Start(off))?;
@@ -327,9 +346,7 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
         Ok(buf)
     })?;
 
-    let cd = if cd_range.offset >= tail_offset
-        && cd_range.offset + cd_range.size <= file_size
-    {
+    let cd = if cd_range.offset >= tail_offset && cd_range.offset + cd_range.size <= file_size {
         let rel = (cd_range.offset - tail_offset) as usize;
         tail[rel..rel + cd_range.size as usize].to_vec()
     } else {
@@ -356,13 +373,16 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
         return Ok(ExtractedManifest::Modrinth);
     }
 
-    validate_entry_bounds(&entry, file_size)?;
+    validate_entry_bounds(&entry, file_size, policy)?;
 
     reader.seek(SeekFrom::Start(entry.local_header_offset))?;
     let mut local_header = [0u8; 30];
     reader.read_exact(&mut local_header)?;
     if read_u32_le(&local_header, 0) != Some(LOCAL_HEADER_SIG) {
-        return Err(user_error("corrupt ZIP entry header", StatusCode::BAD_REQUEST));
+        return Err(user_error(
+            "corrupt ZIP entry header",
+            StatusCode::BAD_REQUEST,
+        ));
     }
     let local_name_len = read_u16_le(&local_header, 26).unwrap_or(0) as u64;
     let local_extra_len = read_u16_le(&local_header, 28).unwrap_or(0) as u64;
@@ -376,33 +396,38 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
         .checked_add(entry.compressed_size)
         .is_none_or(|end| end > file_size)
     {
-        return Err(user_error("corrupt ZIP entry bounds", StatusCode::BAD_REQUEST));
+        return Err(user_error(
+            "corrupt ZIP entry bounds",
+            StatusCode::BAD_REQUEST,
+        ));
     }
 
     reader.seek(SeekFrom::Start(data_start))?;
     let mut compressed = vec![0u8; entry.compressed_size as usize];
     reader.read_exact(&mut compressed)?;
 
-    let bytes = decompress_entry(entry.method, &compressed)?;
+    let bytes = decompress_entry(entry.method, &compressed, policy)?;
     Ok(ExtractedManifest::Curseforge(bytes))
 }
 
-/// Sends a GET request (with optional Range header) following at most `MAX_REDIRECTS`
-/// redirects strictly within `allowed_hosts`. Never sends any API keys or credentials.
+/// Sends an archive GET request, applying the administrator's URL, TLS, timeout and
+/// redirect policy. Never sends the platform API key.
 async fn get_allowed(
     url: &str,
     allowed_hosts: &[&str],
     range: Option<&str>,
+    policy: &SecurityPolicy,
 ) -> Result<(String, reqwest::Response), anyhow::Error> {
     let mut current = url.to_string();
-    for _ in 0..=MAX_REDIRECTS {
-        if !is_https_url_on(&current, allowed_hosts) {
+    let client = archive_client(policy)?;
+    for _ in 0..=policy.panel_max_redirects {
+        if !policy.allows_url(&current, allowed_hosts) {
             return Err(user_error(
                 "modpack archive URL host is not allowed",
                 StatusCode::BAD_GATEWAY,
             ));
         }
-        let mut req = ARCHIVE_CLIENT.get(&current);
+        let mut req = client.get(&current);
         if let Some(r) = range {
             req = req.header("Range", r);
         }
@@ -462,6 +487,7 @@ async fn fetch_range_exact(
     allowed_hosts: &[&str],
     offset: u64,
     len: usize,
+    policy: &SecurityPolicy,
 ) -> Result<Vec<u8>, anyhow::Error> {
     if len == 0 {
         return Ok(Vec::new());
@@ -470,7 +496,7 @@ async fn fetch_range_exact(
         .checked_add(len as u64 - 1)
         .ok_or_else(|| user_error("invalid ZIP range", StatusCode::BAD_REQUEST))?;
     let range = format!("bytes={offset}-{end}");
-    let (_, response) = get_allowed(url, allowed_hosts, Some(&range)).await?;
+    let (_, response) = get_allowed(url, allowed_hosts, Some(&range), policy).await?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(user_error(
             format!(
@@ -509,6 +535,7 @@ async fn fetch_range_exact(
 
 pub async fn read_bounded_stream_to_tempfile(
     response: reqwest::Response,
+    policy: &SecurityPolicy,
 ) -> Result<(std::fs::File, u64), anyhow::Error> {
     let std_file = tempfile::tempfile()?;
     let mut file = tokio::fs::File::from_std(std_file);
@@ -523,7 +550,7 @@ pub async fn read_bounded_stream_to_tempfile(
             )
         })?;
         total = total.saturating_add(chunk.len() as u64);
-        if total > MAX_ARCHIVE_BYTES {
+        if total > policy.panel_max_archive_bytes {
             return Err(user_error(
                 "modpack archive exceeds maximum supported size",
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -541,9 +568,11 @@ pub async fn read_bounded_stream_to_tempfile(
 pub async fn fetch_remote_curseforge_manifest(
     url: &str,
     allowed_hosts: &[&str],
+    policy: &SecurityPolicy,
 ) -> Result<Vec<u8>, anyhow::Error> {
     let tail_range = format!("bytes=-{MAX_EOCD_SCAN}");
-    let (resolved_url, response) = get_allowed(url, allowed_hosts, Some(&tail_range)).await?;
+    let (resolved_url, response) =
+        get_allowed(url, allowed_hosts, Some(&tail_range), policy).await?;
 
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let content_range = response
@@ -575,16 +604,23 @@ pub async fn fetch_remote_curseforge_manifest(
 
                 // First try resolving EOCD purely within tail (and detect if we need an extra ZIP64 fetch).
                 let mut needed_zip64: Option<u64> = None;
-                let cd_range = match locate_central_directory(&tail, tail_offset, file_size, |off, _| {
-                    needed_zip64 = Some(off);
-                    Err(anyhow::anyhow!("need zip64 range"))
-                }) {
+                let cd_range = match locate_central_directory(
+                    &tail,
+                    tail_offset,
+                    file_size,
+                    policy,
+                    |off, _| {
+                        needed_zip64 = Some(off);
+                        Err(anyhow::anyhow!("need zip64 range"))
+                    },
+                ) {
                     Ok(range) => range,
                     Err(_) if needed_zip64.is_some() => {
                         let z64_off = needed_zip64.unwrap();
                         let z64_bytes =
-                            fetch_range_exact(&resolved_url, allowed_hosts, z64_off, 56).await?;
-                        locate_central_directory(&tail, tail_offset, file_size, |_, _| {
+                            fetch_range_exact(&resolved_url, allowed_hosts, z64_off, 56, policy)
+                                .await?;
+                        locate_central_directory(&tail, tail_offset, file_size, policy, |_, _| {
                             Ok(z64_bytes.clone())
                         })?
                     }
@@ -602,17 +638,19 @@ pub async fn fetch_remote_curseforge_manifest(
                         allowed_hosts,
                         cd_range.offset,
                         cd_range.size as usize,
+                        policy,
                     )
                     .await?
                 };
 
-                let entry = find_manifest_entry(&cd, ManifestLookup::CurseforgeOnly).ok_or_else(|| {
-                    user_error(
-                        "the modpack archive has no manifest.json",
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                    )
-                })?;
-                validate_entry_bounds(&entry, file_size)?;
+                let entry =
+                    find_manifest_entry(&cd, ManifestLookup::CurseforgeOnly).ok_or_else(|| {
+                        user_error(
+                            "the modpack archive has no manifest.json",
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                        )
+                    })?;
+                validate_entry_bounds(&entry, file_size, policy)?;
 
                 // Fetch local header (30 bytes) + name + extra + compressed payload.
                 // Read header first (or header + slack) to get exact data_start.
@@ -621,10 +659,14 @@ pub async fn fetch_remote_curseforge_manifest(
                     allowed_hosts,
                     entry.local_header_offset,
                     30,
+                    policy,
                 )
                 .await?;
                 if read_u32_le(&local_header, 0) != Some(LOCAL_HEADER_SIG) {
-                    return Err(user_error("corrupt ZIP entry header", StatusCode::BAD_REQUEST));
+                    return Err(user_error(
+                        "corrupt ZIP entry header",
+                        StatusCode::BAD_REQUEST,
+                    ));
                 }
                 let local_name_len = read_u16_le(&local_header, 26).unwrap_or(0) as u64;
                 let local_extra_len = read_u16_le(&local_header, 28).unwrap_or(0) as u64;
@@ -633,12 +675,17 @@ pub async fn fetch_remote_curseforge_manifest(
                     .checked_add(30)
                     .and_then(|v| v.checked_add(local_name_len))
                     .and_then(|v| v.checked_add(local_extra_len))
-                    .ok_or_else(|| user_error("corrupt ZIP entry header", StatusCode::BAD_REQUEST))?;
+                    .ok_or_else(|| {
+                        user_error("corrupt ZIP entry header", StatusCode::BAD_REQUEST)
+                    })?;
                 if data_start
                     .checked_add(entry.compressed_size)
                     .is_none_or(|end| end > file_size)
                 {
-                    return Err(user_error("corrupt ZIP entry bounds", StatusCode::BAD_REQUEST));
+                    return Err(user_error(
+                        "corrupt ZIP entry bounds",
+                        StatusCode::BAD_REQUEST,
+                    ));
                 }
 
                 let compressed = fetch_range_exact(
@@ -646,9 +693,10 @@ pub async fn fetch_remote_curseforge_manifest(
                     allowed_hosts,
                     data_start,
                     entry.compressed_size as usize,
+                    policy,
                 )
                 .await?;
-                return decompress_entry(entry.method, &compressed);
+                return decompress_entry(entry.method, &compressed, policy);
             }
         }
     }
@@ -658,7 +706,7 @@ pub async fn fetch_remote_curseforge_manifest(
     let response = if response.status().is_success() {
         response
     } else {
-        let (_, plain) = get_allowed(&resolved_url, allowed_hosts, None).await?;
+        let (_, plain) = get_allowed(&resolved_url, allowed_hosts, None, policy).await?;
         if !plain.status().is_success() {
             return Err(user_error(
                 format!("modpack CDN returned HTTP {}", plain.status()),
@@ -668,9 +716,10 @@ pub async fn fetch_remote_curseforge_manifest(
         plain
     };
 
-    let (mut file, total) = read_bounded_stream_to_tempfile(response).await?;
+    let (mut file, total) = read_bounded_stream_to_tempfile(response, policy).await?;
+    let policy = policy.clone();
     let extracted = tokio::task::spawn_blocking(move || {
-        extract_manifest_from_reader(&mut file, total, ManifestLookup::CurseforgeOnly)
+        extract_manifest_from_reader(&mut file, total, ManifestLookup::CurseforgeOnly, &policy)
     })
     .await??;
 
@@ -766,9 +815,13 @@ mod tests {
             ]);
             let len = archive.len() as u64;
             let mut cursor = Cursor::new(archive);
-            let extracted =
-                extract_manifest_from_reader(&mut cursor, len, ManifestLookup::CurseforgeOnly)
-                    .unwrap();
+            let extracted = extract_manifest_from_reader(
+                &mut cursor,
+                len,
+                ManifestLookup::CurseforgeOnly,
+                &SecurityPolicy::default(),
+            )
+            .unwrap();
             assert_eq!(extracted, ExtractedManifest::Curseforge(manifest.to_vec()));
         }
     }
@@ -784,6 +837,7 @@ mod tests {
             &mut Cursor::new(mrpack),
             len,
             ManifestLookup::UploadAuto,
+            &SecurityPolicy::default(),
         )
         .unwrap();
         assert_eq!(extracted, ExtractedManifest::Modrinth);
@@ -795,6 +849,46 @@ mod tests {
                 &mut Cursor::new(unknown),
                 len,
                 ManifestLookup::UploadAuto,
+                &SecurityPolicy::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn configured_manifest_and_directory_limits_are_enforced() {
+        let archive = make_zip(&[("manifest.json", b"0123456789", true)]);
+        let size = archive.len() as u64;
+        let mut policy = SecurityPolicy {
+            panel_max_manifest_bytes: 5,
+            ..Default::default()
+        };
+        assert!(
+            extract_manifest_from_reader(
+                &mut Cursor::new(&archive),
+                size,
+                ManifestLookup::CurseforgeOnly,
+                &policy,
+            )
+            .is_err()
+        );
+        policy.panel_max_manifest_bytes = 100;
+        assert!(
+            extract_manifest_from_reader(
+                &mut Cursor::new(&archive),
+                size,
+                ManifestLookup::CurseforgeOnly,
+                &policy,
+            )
+            .is_ok()
+        );
+        policy.panel_max_central_directory_bytes = 1;
+        assert!(
+            extract_manifest_from_reader(
+                &mut Cursor::new(&archive),
+                size,
+                ManifestLookup::CurseforgeOnly,
+                &policy,
             )
             .is_err()
         );
@@ -807,10 +901,14 @@ mod tests {
                 &mut Cursor::new(b"not a zip at all"),
                 16,
                 ManifestLookup::UploadAuto,
+                &SecurityPolicy::default(),
             )
             .is_err()
         );
-        assert_eq!(parse_content_range("bytes 0-65556/100000"), Some((0, 65556, 100000)));
+        assert_eq!(
+            parse_content_range("bytes 0-65556/100000"),
+            Some((0, 65556, 100000))
+        );
         assert_eq!(parse_content_range("bytes 10-5/100"), None);
         assert_eq!(parse_content_range("bytes 0-100/100"), None);
     }

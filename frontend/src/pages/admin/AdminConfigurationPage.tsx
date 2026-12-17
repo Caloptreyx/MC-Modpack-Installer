@@ -25,7 +25,9 @@ import verifyCurseforgeKey from '../../api/admin/verifyCurseforgeKey.ts';
 import { ProviderDot } from '../../components/ProviderMark.tsx';
 import { isValidProjectRef } from '../../lib/policy.ts';
 import { modpackQueryKeys } from '../../lib/queryKeys.ts';
+import { securityPolicySchema } from '../../lib/schemas.ts';
 import { useExtTranslations } from '../../translations.ts';
+import SecuritySettings from './SecuritySettings.tsx';
 
 export default function AdminConfigurationPage() {
   const { t: tExt } = useExtTranslations();
@@ -66,12 +68,17 @@ export default function AdminConfigurationPage() {
   const validInstallerImage = trimmedImage.length > 0 && !/\s/.test(trimmedImage);
   const invalidBlocked = settings.blockedProjects.filter((entry) => !isValidProjectRef(entry));
   const invalidRecommended = settings.recommendedProjects.filter((entry) => !isValidProjectRef(entry));
-  const validForm = validInstallerImage && invalidBlocked.length === 0 && invalidRecommended.length === 0;
+  const validForm =
+    validInstallerImage &&
+    invalidBlocked.length === 0 &&
+    invalidRecommended.length === 0 &&
+    securityPolicySchema.safeParse(settings.security).success;
 
   const doSave = async () => {
     setSaving(true);
     try {
       const saved = await updateSettings({
+        security: settings.security,
         modrinthEnabled: settings.modrinthEnabled,
         curseforgeEnabled: settings.curseforgeEnabled,
         curseforgeApiKey: removingKey ? '' : trimmedApiKey || undefined,
@@ -117,6 +124,7 @@ export default function AdminConfigurationPage() {
           <Tabs.Tab value='providers'>{tExt('pages.admin.modpacks.tabs.providers', {})}</Tabs.Tab>
           <Tabs.Tab value='installation'>{tExt('pages.admin.modpacks.tabs.installation', {})}</Tabs.Tab>
           <Tabs.Tab value='policies'>{tExt('pages.admin.modpacks.tabs.policies', {})}</Tabs.Tab>
+          <Tabs.Tab value='security'>{tExt('pages.admin.modpacks.tabs.security', {})}</Tabs.Tab>
         </Tabs.List>
 
         <Tabs.Panel value='providers' pt='md'>
@@ -231,6 +239,14 @@ export default function AdminConfigurationPage() {
           </Stack>
         </Tabs.Panel>
 
+        <Tabs.Panel value='security' pt='md'>
+          <SecuritySettings
+            value={settings.security}
+            disabled={!canManage}
+            onChange={(security) => update({ security })}
+          />
+        </Tabs.Panel>
+
         <Tabs.Panel value='policies' pt='md'>
           <Stack gap='md'>
             <fieldset disabled={!canManage} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
@@ -269,7 +285,7 @@ export default function AdminConfigurationPage() {
         </Tabs.Panel>
       </Tabs>
 
-      <Group justify='flex-end'>
+      <Group justify='flex-start'>
         <AdminCan action='modpacks.manage' cantSave>
           <Button onClick={doSave} loading={saving} disabled={!validForm}>
             {tExt('pages.admin.modpacks.button.save', {})}
