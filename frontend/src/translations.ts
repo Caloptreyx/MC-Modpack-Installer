@@ -326,7 +326,9 @@ const translations = defineTranslations({
             panelRequestTimeoutSeconds: 'Panel archive request timeout (seconds)',
             panelConnectTimeoutSeconds: 'Panel archive connection timeout (seconds)',
             panelReadTimeoutSeconds: 'Panel archive read timeout (seconds)',
-            restoreDefaults: 'Restore secure defaults',
+            restoreDefaults: 'Restore defaults',
+            restoreDefaultsWarning:
+              'This will immediately save and apply the default security policies and limits, replacing your customizations. Other unsaved settings will not be saved or reset. Do you want to continue?',
             invalidLimit: 'Enter an integer between 1 and 1099511627776.',
           },
           policies: {

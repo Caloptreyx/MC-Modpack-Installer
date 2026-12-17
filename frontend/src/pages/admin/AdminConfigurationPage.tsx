@@ -15,6 +15,7 @@ import Switch from '@/elements/input/Switch.tsx';
 import TagsInput from '@/elements/input/TagsInput.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Tabs from '@/elements/layout/Tabs.tsx';
+import ConfirmationModal from '@/elements/modals/ConfirmationModal.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
@@ -45,6 +46,7 @@ export default function AdminConfigurationPage() {
   const [removingKey, setRemovingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [confirmRestore, setConfirmRestore] = useState(false);
 
   useEffect(() => {
     if (data) setSettings(data);
@@ -114,6 +116,35 @@ export default function AdminConfigurationPage() {
       addToast(httpErrorToHuman(err), 'error');
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const doRestoreDefaults = async () => {
+    if (!canManage || saving) return;
+    setSaving(true);
+    try {
+      // Preserve unrelated saved settings and leave unsaved form edits untouched.
+      const current = await getSettings();
+      const saved = await updateSettings({
+        ...current,
+        security: securityPolicySchema.parse({}),
+      });
+      setSettings((draft) => (draft ? { ...draft, security: saved.security } : saved));
+      // Mark the cached admin snapshot stale without replacing the current draft.
+      void queryClient.invalidateQueries({
+        queryKey: modpackQueryKeys.adminSettings(),
+        refetchType: 'none',
+      });
+      void queryClient.invalidateQueries({
+        queryKey: modpackQueryKeys.all(),
+        predicate: (query) => query.queryKey[2] !== 'admin',
+      });
+      setConfirmRestore(false);
+      addToast(tExt('pages.admin.modpacks.toast.saved', {}), 'success');
+    } catch (err) {
+      addToast(httpErrorToHuman(err), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -285,12 +316,25 @@ export default function AdminConfigurationPage() {
         </Tabs.Panel>
       </Tabs>
 
+      <ConfirmationModal
+        opened={confirmRestore}
+        onClose={() => setConfirmRestore(false)}
+        title={tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        confirm={tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        confirmColor='red'
+        onConfirmed={doRestoreDefaults}
+      >
+        <Alert color='yellow'>{tExt('pages.admin.modpacks.security.restoreDefaultsWarning', {})}</Alert>
+      </ConfirmationModal>
       <Group justify='flex-start'>
         <AdminCan action='modpacks.manage' cantSave>
           <Button onClick={doSave} loading={saving} disabled={!validForm}>
             {tExt('pages.admin.modpacks.button.save', {})}
           </Button>
         </AdminCan>
+        <Button color='red' disabled={!canManage || saving} onClick={() => setConfirmRestore(true)}>
+          {tExt('pages.admin.modpacks.security.restoreDefaults', {})}
+        </Button>
       </Group>
     </Stack>
   );

@@ -1,5 +1,4 @@
 import { Stack } from '@mantine/core';
-import Button from '@/elements/buttons/Button.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Switch from '@/elements/input/Switch.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
@@ -55,9 +54,6 @@ export default function SecuritySettings({
   return (
     <Stack gap='md'>
       <Alert color='blue'>{t('pages.admin.modpacks.security.info', {})}</Alert>
-      <Button variant='default' disabled={disabled} onClick={() => onChange(securityPolicySchema.parse({}))}>
-        {t('pages.admin.modpacks.security.restoreDefaults', {})}
-      </Button>
       {switches.map((key) => (
         <Switch
           key={key}
