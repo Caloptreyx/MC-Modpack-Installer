@@ -410,32 +410,46 @@ pub fn extract_manifest_from_reader<R: Read + Seek>(
     Ok(ExtractedManifest::Curseforge(bytes))
 }
 
-/// Sends an archive GET request, applying the administrator's URL, TLS, timeout and
+enum RequestError {
+    Policy(anyhow::Error),
+    Transport(anyhow::Error),
+}
+
+impl RequestError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Policy(err) | Self::Transport(err) => err,
+        }
+    }
+}
+
+/// Sends an archive HTTP request, applying the administrator's URL, TLS, timeout and
 /// redirect policy. Never sends the platform API key.
-async fn get_allowed(
+async fn request_allowed(
+    method: reqwest::Method,
     url: &str,
     allowed_hosts: &[&str],
     range: Option<&str>,
     policy: &SecurityPolicy,
-) -> Result<(String, reqwest::Response), anyhow::Error> {
+) -> Result<(String, reqwest::Response), RequestError> {
     let mut current = url.to_string();
-    let client = archive_client(policy)?;
+    let client = archive_client(policy).map_err(|err| RequestError::Policy(err.into()))?;
     for _ in 0..=policy.panel_max_redirects {
         if !policy.allows_url(&current, allowed_hosts) {
-            return Err(user_error(
+            return Err(RequestError::Policy(user_error(
                 "modpack archive URL host is not allowed",
                 StatusCode::BAD_GATEWAY,
-            ));
+            )));
         }
-        let mut req = client.get(&current);
+        let mut req = client.request(method.clone(), &current);
         if let Some(r) = range {
             req = req.header("Range", r);
         }
         let response = req.send().await.map_err(|err| {
-            user_error(
+            RequestError::Transport(user_error(
                 format!("failed to fetch modpack archive: {err}"),
                 StatusCode::BAD_GATEWAY,
-            )
+            ))
         })?;
         let status = response.status();
         if status.is_redirection() {
@@ -444,28 +458,39 @@ async fn get_allowed(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             else {
-                return Err(user_error(
+                return Err(RequestError::Policy(user_error(
                     "modpack CDN returned a redirect without Location",
                     StatusCode::BAD_GATEWAY,
-                ));
+                )));
             };
             let next = url::Url::parse(&current)
                 .and_then(|base| base.join(location))
                 .map_err(|_| {
-                    user_error(
+                    RequestError::Policy(user_error(
                         "modpack CDN returned an invalid redirect URL",
                         StatusCode::BAD_GATEWAY,
-                    )
+                    ))
                 })?;
             current = next.to_string();
             continue;
         }
         return Ok((current, response));
     }
-    Err(user_error(
+    Err(RequestError::Policy(user_error(
         "too many redirects while fetching modpack archive",
         StatusCode::BAD_GATEWAY,
-    ))
+    )))
+}
+
+async fn get_allowed(
+    url: &str,
+    allowed_hosts: &[&str],
+    range: Option<&str>,
+    policy: &SecurityPolicy,
+) -> Result<(String, reqwest::Response), anyhow::Error> {
+    request_allowed(reqwest::Method::GET, url, allowed_hosts, range, policy)
+        .await
+        .map_err(RequestError::into_error)
 }
 
 /// Parses `Content-Range: bytes <start>-<end>/<total>` returning `(start, end, total)`.
@@ -570,9 +595,32 @@ pub async fn fetch_remote_curseforge_manifest(
     allowed_hosts: &[&str],
     policy: &SecurityPolicy,
 ) -> Result<Vec<u8>, anyhow::Error> {
-    let tail_range = format!("bytes=-{MAX_EOCD_SCAN}");
+    // Some CDNs (such as Fastly/Varnish on mediafilez.forgecdn.net) reject suffix ranges
+    // (`bytes=-N`) with HTTP 501. Probe with HEAD first to follow redirects and learn
+    // Content-Length so we can issue an explicit `bytes=<start>-<end>` range request.
+    let (target_url, tail_range) =
+        match request_allowed(reqwest::Method::HEAD, url, allowed_hosts, None, policy).await {
+            Ok((head_url, head_resp)) if head_resp.status().is_success() => {
+                let total_len = head_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&n| n > 0);
+                if let Some(len) = total_len {
+                    let start = len.saturating_sub(MAX_EOCD_SCAN);
+                    (head_url, format!("bytes={start}-{}", len - 1))
+                } else {
+                    (head_url, format!("bytes=-{MAX_EOCD_SCAN}"))
+                }
+            }
+            Ok(_) | Err(RequestError::Transport(_)) => {
+                (url.to_string(), format!("bytes=-{MAX_EOCD_SCAN}"))
+            }
+            Err(RequestError::Policy(err)) => return Err(err),
+        };
     let (resolved_url, response) =
-        get_allowed(url, allowed_hosts, Some(&tail_range), policy).await?;
+        get_allowed(&target_url, allowed_hosts, Some(&tail_range), policy).await?;
 
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let content_range = response
@@ -911,5 +959,371 @@ mod tests {
         );
         assert_eq!(parse_content_range("bytes 10-5/100"), None);
         assert_eq!(parse_content_range("bytes 0-100/100"), None);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        range: Option<String>,
+    }
+
+    #[derive(Clone)]
+    enum MockReply {
+        Archive {
+            bytes: Vec<u8>,
+            head_status: u16,
+            head_content_length: bool,
+            reject_suffix_range: bool,
+        },
+        Redirect(String),
+    }
+
+    async fn spawn_mock_server(
+        handler: impl Fn(&RecordedRequest) -> MockReply + Send + Sync + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_task = log.clone();
+        let handler = std::sync::Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let log = log_task.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > 16 * 1024 {
+                            return;
+                        }
+                    }
+
+                    let text = String::from_utf8_lossy(&buf);
+                    let mut lines = text.split("\r\n");
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut range = None;
+                    for line in lines {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("range")
+                        {
+                            range = Some(v.trim().to_string());
+                        }
+                    }
+
+                    let req = RecordedRequest {
+                        method: method.clone(),
+                        path,
+                        range: range.clone(),
+                    };
+                    log.lock().unwrap().push(req.clone());
+
+                    let reply = handler(&req);
+                    match reply {
+                        MockReply::Redirect(location) => {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        MockReply::Archive {
+                            bytes,
+                            head_status,
+                            head_content_length,
+                            reject_suffix_range,
+                        } => {
+                            let total = bytes.len();
+                            if method == "HEAD" {
+                                let status_text = match head_status {
+                                    200 => "200 OK",
+                                    405 => "405 Method Not Allowed",
+                                    _ => "500 Internal Server Error",
+                                };
+                                let cl = if head_status == 200 && head_content_length {
+                                    format!("Content-Length: {total}\r\n")
+                                } else {
+                                    String::new()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status_text}\r\n{cl}Connection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            } else if let Some(ref r) = range {
+                                let spec = r.strip_prefix("bytes=").unwrap_or("");
+                                if let Some(suffix_str) = spec.strip_prefix('-') {
+                                    if reject_suffix_range {
+                                        let resp = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = stream.write_all(resp.as_bytes()).await;
+                                    } else {
+                                        let suffix: usize = suffix_str.parse().unwrap();
+                                        let start = total.saturating_sub(suffix);
+                                        let end = total - 1;
+                                        let slice = &bytes[start..=end];
+                                        let head = format!(
+                                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            slice.len()
+                                        );
+                                        let _ = stream.write_all(head.as_bytes()).await;
+                                        let _ = stream.write_all(slice).await;
+                                    }
+                                } else if let Some((s, e)) = spec.split_once('-') {
+                                    let start: usize = s.parse().unwrap();
+                                    let end = e.parse::<usize>().unwrap().min(total - 1);
+                                    let slice = &bytes[start..=end];
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(slice).await;
+                                }
+                            } else {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&bytes).await;
+                            }
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (port, log, handle)
+    }
+
+    fn local_test_policy() -> SecurityPolicy {
+        SecurityPolicy {
+            require_https: false,
+            restrict_ports: false,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn head_probing_sends_explicit_byte_range_for_tail_fetch() {
+        let manifest = br#"{"name":"LargePack","files":[{"projectID":10,"fileID":20}]}"#;
+        // Pad past MAX_EOCD_SCAN so the explicit tail range has a non-zero start offset.
+        let padding = vec![b'x'; MAX_EOCD_SCAN as usize + 4096];
+        let archive = make_zip(&[
+            ("overrides/padding.bin", &padding, false),
+            ("manifest.json", manifest, true),
+        ]);
+        let total = archive.len() as u64;
+        let expected_start = total - MAX_EOCD_SCAN;
+        let expected_tail_range = format!("bytes={expected_start}-{}", total - 1);
+
+        let archive_clone = archive.clone();
+        let (port, log, server) = spawn_mock_server(move |_| MockReply::Archive {
+            bytes: archive_clone.clone(),
+            head_status: 200,
+            head_content_length: true,
+            reject_suffix_range: true,
+        })
+        .await;
+
+        let url = format!("http://127.0.0.1:{port}/pack.zip");
+        let extracted =
+            fetch_remote_curseforge_manifest(&url, &["127.0.0.1"], &local_test_policy())
+                .await
+                .unwrap();
+        server.abort();
+
+        assert_eq!(extracted, manifest);
+        let requests = log.lock().unwrap();
+        assert_eq!(
+            requests[0],
+            RecordedRequest {
+                method: "HEAD".to_string(),
+                path: "/pack.zip".to_string(),
+                range: None,
+            }
+        );
+        assert_eq!(
+            requests[1],
+            RecordedRequest {
+                method: "GET".to_string(),
+                path: "/pack.zip".to_string(),
+                range: Some(expected_tail_range),
+            }
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.range.as_deref().is_some_and(|v| v.starts_with("bytes=-"))),
+            "should never send a suffix range when HEAD returns Content-Length: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|r| r.method == "GET")
+                .all(|r| r.range.is_some()),
+            "should not fall back to a full-body GET: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_failure_and_missing_content_length_fall_back_cleanly() {
+        let manifest = br#"{"name":"FallbackPack","files":[]}"#;
+        let archive = make_zip(&[("manifest.json", manifest, true)]);
+        let suffix_range = format!("bytes=-{MAX_EOCD_SCAN}");
+
+        // 1. HEAD returns 405 -> falls back to suffix range and extracts via 206.
+        let archive_a = archive.clone();
+        let (port_a, log_a, server_a) = spawn_mock_server(move |_| MockReply::Archive {
+            bytes: archive_a.clone(),
+            head_status: 405,
+            head_content_length: false,
+            reject_suffix_range: false,
+        })
+        .await;
+        let extracted_a = fetch_remote_curseforge_manifest(
+            &format!("http://127.0.0.1:{port_a}/pack.zip"),
+            &["127.0.0.1"],
+            &local_test_policy(),
+        )
+        .await
+        .unwrap();
+        server_a.abort();
+
+        assert_eq!(extracted_a, manifest);
+        let reqs_a = log_a.lock().unwrap();
+        assert_eq!(reqs_a[0].method, "HEAD");
+        assert_eq!(reqs_a[1].method, "GET");
+        assert_eq!(reqs_a[1].range.as_deref(), Some(suffix_range.as_str()));
+
+        // 2. HEAD omits Content-Length and server returns 501 for suffix range -> falls back to plain GET.
+        let archive_b = archive.clone();
+        let (port_b, log_b, server_b) = spawn_mock_server(move |_| MockReply::Archive {
+            bytes: archive_b.clone(),
+            head_status: 200,
+            head_content_length: false,
+            reject_suffix_range: true,
+        })
+        .await;
+        let extracted_b = fetch_remote_curseforge_manifest(
+            &format!("http://127.0.0.1:{port_b}/pack.zip"),
+            &["127.0.0.1"],
+            &local_test_policy(),
+        )
+        .await
+        .unwrap();
+        server_b.abort();
+
+        assert_eq!(extracted_b, manifest);
+        let reqs_b = log_b.lock().unwrap();
+        assert_eq!(reqs_b.len(), 3);
+        assert_eq!(reqs_b[0].method, "HEAD");
+        assert_eq!(reqs_b[1].method, "GET");
+        assert_eq!(reqs_b[1].range.as_deref(), Some(suffix_range.as_str()));
+        assert_eq!(reqs_b[2].method, "GET");
+        assert_eq!(reqs_b[2].range, None);
+    }
+
+    #[tokio::test]
+    async fn head_redirect_reuses_resolved_url_and_enforces_allowed_hosts() {
+        let manifest = br#"{"name":"RedirectPack","files":[]}"#;
+        let archive = make_zip(&[("manifest.json", manifest, true)]);
+        let expected_range = format!("bytes=0-{}", archive.len() - 1);
+
+        // Allowed redirect: edge server redirects HEAD to final CDN listener; GET hits final URL directly.
+        let archive_clone = archive.clone();
+        let (cdn_port, cdn_log, cdn_server) = spawn_mock_server(move |_| MockReply::Archive {
+            bytes: archive_clone.clone(),
+            head_status: 200,
+            head_content_length: true,
+            reject_suffix_range: true,
+        })
+        .await;
+
+        let target = format!("http://127.0.0.1:{cdn_port}/files/pack.zip");
+        let (edge_port, edge_log, edge_server) = spawn_mock_server(move |req| {
+            if req.path == "/blocked" {
+                MockReply::Redirect("http://disallowed.example/files/pack.zip".to_string())
+            } else {
+                MockReply::Redirect(target.clone())
+            }
+        })
+        .await;
+
+        let extracted = fetch_remote_curseforge_manifest(
+            &format!("http://127.0.0.1:{edge_port}/redirect"),
+            &["127.0.0.1"],
+            &local_test_policy(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(extracted, manifest);
+        {
+            let edge_reqs = edge_log.lock().unwrap();
+            assert_eq!(
+                *edge_reqs,
+                vec![RecordedRequest {
+                    method: "HEAD".to_string(),
+                    path: "/redirect".to_string(),
+                    range: None,
+                }],
+                "GET should reuse the resolved URL from HEAD instead of hitting the redirect again"
+            );
+        }
+        {
+            let cdn_reqs = cdn_log.lock().unwrap();
+            assert_eq!(cdn_reqs[0].method, "HEAD");
+            assert_eq!(cdn_reqs[0].path, "/files/pack.zip");
+            assert_eq!(cdn_reqs[1].method, "GET");
+            assert_eq!(cdn_reqs[1].path, "/files/pack.zip");
+            assert_eq!(cdn_reqs[1].range.as_deref(), Some(expected_range.as_str()));
+        }
+
+        // Disallowed redirect target on HEAD must be rejected immediately by allowed_hosts.
+        edge_log.lock().unwrap().clear();
+        let err = fetch_remote_curseforge_manifest(
+            &format!("http://127.0.0.1:{edge_port}/blocked"),
+            &["127.0.0.1"],
+            &local_test_policy(),
+        )
+        .await
+        .unwrap_err();
+        cdn_server.abort();
+        edge_server.abort();
+
+        assert!(
+            err.to_string().contains("not allowed"),
+            "expected host allowlist error, got: {err}"
+        );
+        let edge_reqs = edge_log.lock().unwrap();
+        assert_eq!(
+            edge_reqs.len(),
+            1,
+            "should fail immediately on disallowed HEAD redirect without retrying GET: {edge_reqs:?}"
+        );
+        assert_eq!(edge_reqs[0].method, "HEAD");
     }
 }
